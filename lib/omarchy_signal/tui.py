@@ -2473,7 +2473,13 @@ class App:
             return []
         th = self.theme
         width = max(10, bubble_w - 4)
-        host = urlsplit(url).hostname or ""
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname or ""
+        except ValueError:
+            return []
+        if not host or parts.username is not None or parts.password is not None or "@" in parts.netloc:
+            return []
         title = truncate(clean_text(pv.get("title") or host, single_line=True), width)
         out = [Line(indent + T.fg(th.accent) + "▌ " + T.BOLD + links.osc8(href, title) + T.RESET,
                     str_width(title) + 4, right=right)]

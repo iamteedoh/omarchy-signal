@@ -119,13 +119,20 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
-def _get(url: str, accept: str, limit: int, opener=None, timeout: float = TIMEOUT_S) -> tuple[str, str, bytes]:
+CHUNK_SIZE = 16384
+
+
+def _get(url: str, accept: str, limit: int, opener=None, timeout: float = TIMEOUT_S,
+         deadline: float | None = None) -> tuple[str, str, bytes]:
     """GET ``url`` following checked redirects. Returns (final url, content type, body)."""
-    for _ in range(MAX_REDIRECTS + 1):
-        if timeout <= 0:
+    if deadline is None:
+        deadline = time.monotonic() + timeout
+    for hop in range(MAX_REDIRECTS + 1):
+        rem = timeout if hop == 0 else min(timeout, deadline - time.monotonic())
+        if rem <= 0:
             raise PreviewError("out of time")
         host, path = _check_url(url)
-        conn = opener(host) if opener else _PinnedHTTPS(host, _resolve(host), timeout)
+        conn = opener(host) if opener else _PinnedHTTPS(host, _resolve(host), rem)
         try:
             conn.request("GET", path, headers={"User-Agent": USER_AGENT, "Accept": accept,
                                                "Accept-Encoding": "identity"})
@@ -139,11 +146,23 @@ def _get(url: str, accept: str, limit: int, opener=None, timeout: float = TIMEOU
             if resp.status != 200:
                 raise PreviewError(f"HTTP {resp.status}")
             ctype = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
+            is_html = ctype in ("text/html", "application/xhtml+xml")
+            cap = min(limit, MAX_HTML) if is_html else limit
             length = resp.getheader("Content-Length")
-            if length and length.isdigit() and int(length) > limit and not ctype.startswith("text/html"):
+            if length and length.isdigit() and int(length) > cap and not is_html:
                 raise PreviewError("too large")
-            body = resp.read(limit + 1)
-            return url, ctype, body[:limit] if ctype.startswith("text/html") else body
+            want = cap if is_html else cap + 1
+            chunks: list[bytes] = []
+            total = 0
+            while total < want:
+                if time.monotonic() >= deadline:
+                    raise PreviewError("out of time")
+                part = resp.read(min(CHUNK_SIZE, want - total))
+                if not part:
+                    break
+                chunks.append(part)
+                total += len(part)
+            return url, ctype, b"".join(chunks)
         finally:
             conn.close()
     raise PreviewError("too many redirects")
@@ -228,10 +247,12 @@ def fetch(url: str, image_dir: Path, *, opener=None, budget: float = BUDGET_S) -
     bounds the whole thing in seconds: the page gets at most :data:`TIMEOUT_S`
     of it and the picture whatever is left, so a slow picture costs the
     preview its picture, never its title."""
-    deadline = time.monotonic() + budget
+    now = time.monotonic()
+    deadline = now + budget
+    page_timeout = min(TIMEOUT_S, budget)
     try:
         final, ctype, body = _get(url, "text/html,image/*;q=0.9,*/*;q=0.1", MAX_IMAGE, opener,
-                                  timeout=min(TIMEOUT_S, budget))
+                                  timeout=page_timeout, deadline=min(deadline, now + page_timeout))
         host = urlsplit(final).hostname or ""
         if ctype in IMAGE_TYPES:
             # A link straight to a picture: the picture is the preview.
@@ -249,7 +270,8 @@ def fetch(url: str, image_dir: Path, *, opener=None, budget: float = BUDGET_S) -
         if image:
             try:
                 left = deadline - time.monotonic()
-                _, ictype, idata = _get(urljoin(final, image), "image/*", MAX_IMAGE, opener, timeout=left)
+                _, ictype, idata = _get(urljoin(final, image), "image/*", MAX_IMAGE, opener,
+                                        timeout=left, deadline=deadline)
                 if ictype in IMAGE_TYPES or _image_kind(idata):
                     preview.image_path, preview.image_type = _save_image(idata, image_dir)
             except (PreviewError, OSError, http.client.HTTPException, ValueError):

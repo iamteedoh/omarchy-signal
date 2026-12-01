@@ -244,6 +244,7 @@ class Bridge:
 
     async def run(self) -> None:
         self.paths.ensure()
+        self._sweep_outgoing_previews()
         sock_path = self.paths.socket
         if sock_path.exists():
             if await self._socket_alive(sock_path):
@@ -344,6 +345,9 @@ class Bridge:
         for m in gone:
             if not m.outgoing:
                 self._remove_received_files(m.attachments)
+                self._remove_received_files([pv.image for pv in m.previews if pv.image])
+            else:
+                self._remove_own_preview_images(m.previews)
             conv = self.store.conversation(m.conversation)
             await self._broadcast("removed", {"conversation": m.conversation, "ts": m.ts, "sender": m.sender,
                                               "outgoing": m.outgoing, "expired": True,
@@ -352,6 +356,31 @@ class Bridge:
             log.info("%d disappearing message(s) expired", len(gone))
             await self._broadcast("unread", {"total": self.store.total_unread()})
         return len(gone)
+
+    def _remove_own_preview_images(self, previews: list[Preview]) -> None:
+        """Delete local preview picture copies the bridge stored for outgoing
+        messages, and only those (preview-* inside our attachments directory)."""
+        base = self.paths.attachments_dir.resolve()
+        for pv in previews:
+            if not pv.image or not pv.image.path:
+                continue
+            try:
+                real = Path(pv.image.path).resolve(strict=True)
+            except OSError:
+                continue
+            if real.parent == base and real.name.startswith("preview-") and real.is_file():
+                with contextlib.suppress(OSError):
+                    real.unlink()
+
+    def _sweep_outgoing_previews(self) -> None:
+        """Drop stale temp files left by a timed-out or crashed preview fetch."""
+        tmp = self.paths.attachments_dir / "outgoing-previews"
+        if not tmp.is_dir():
+            return
+        for item in tmp.iterdir():
+            if item.name.startswith("preview-") and item.is_file() and not item.is_symlink():
+                with contextlib.suppress(OSError):
+                    item.unlink()
 
     def _remove_received_files(self, attachments: list[Attachment]) -> None:
         """Delete files signal-cli downloaded for a received message, and only

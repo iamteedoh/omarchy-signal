@@ -275,6 +275,9 @@ test("previewOf flattens the first web link preview for a thread row", () => {
   assert.deepEqual(M.previewOf(null), empty)
   assert.deepEqual(M.previewOf({ previews: [{ url: "javascript:alert(1)", title: "x" }] }), empty)
   assert.deepEqual(M.previewOf({ previews: [{ url: "mailto:a@b.example", title: "x" }] }), empty)
+  assert.deepEqual(M.previewOf({ previews: [{ url: "https://trusted.example:pw@attacker.example/", title: "x" }] }), empty)
+  assert.deepEqual(M.previewOf({ previews: [{ url: "https://[broken.example/", title: "x" }] }), empty)
+  assert.equal(M.previewOf({ previews: [{ url: "https://mastodon.social/@user", title: "u" }] }).previewHost, "mastodon.social")
   // A picture outside an absolute path, or not an image, is not shown; a missing title falls back to the site.
   const p = M.previewOf({ previews: [{ url: "https://a.example/x", image: { path: "/p", contentType: "text/html" } }] })
   assert.deepEqual(p, empty)

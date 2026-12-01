@@ -14,6 +14,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from .sanitize import (GROUP_ID, E164, UUID, Recipient, clean_name, clean_text,
                        safe_filename)
@@ -72,13 +73,20 @@ class Preview:
 
 
 def _preview_url(value: Any) -> str:
-    """The URL of a link preview, or "": http(s) only, no whitespace or controls."""
+    """The URL of a link preview, or "": http(s) only, valid host, no userinfo, whitespace or controls."""
     if not isinstance(value, str) or len(value) > 2048:
         return ""
     lowered = value.lower()
     if not (lowered.startswith("https://") or lowered.startswith("http://")):
         return ""
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value) or clean_text(value) != value:
+        return ""
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+    except ValueError:
+        return ""
+    if not host or parts.username is not None or parts.password is not None or "@" in parts.netloc:
         return ""
     return value
 

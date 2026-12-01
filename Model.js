@@ -319,7 +319,17 @@ function previewOf(m) {
   if (!p) return none
   var url = openableUrl(p.url)
   if (!/^https?:\/\//i.test(url)) return none
-  var host = (/^https?:\/\/([^\/?#:]+)/i.exec(url) || [])[1] || ""
+  var auth = (/^https?:\/\/([^\/?#]+)/i.exec(url) || [])[1] || ""
+  if (!auth || auth.indexOf("@") >= 0) return none
+  var host = ""
+  if (auth.charAt(0) === "[") {
+    var end = auth.indexOf("]")
+    if (end <= 1) return none
+    host = auth.substring(1, end)
+  } else {
+    host = auth.split(":")[0]
+  }
+  if (!host) return none
   var img = p.image && typeof p.image.path === "string" && p.image.path.charAt(0) === "/"
     && /^image\//.test(p.image.contentType || "") ? p.image.path : ""
   var title = singleLine(p.title || "", 200)
