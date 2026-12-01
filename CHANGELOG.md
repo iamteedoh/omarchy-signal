@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0](https://github.com/iamteedoh/omarchy-signal/compare/v0.6.1...v0.7.0) (2026-12-01)
+
+
+### Features
+
+* add link previews, off by default ([#53](https://github.com/iamteedoh/omarchy-signal/issues/53)) ([dc1dc3a](https://github.com/iamteedoh/omarchy-signal/commit/dc1dc3ace108e6710ff0ed326d3a956392fbbd0d))
+* make links in messages clickable in the chat window and popup ([#40](https://github.com/iamteedoh/omarchy-signal/issues/40)) ([e46cf3f](https://github.com/iamteedoh/omarchy-signal/commit/e46cf3f171b768427a49f8c165f6ce1de9f0d5de))
+
 ## [0.6.1](https://github.com/iamteedoh/omarchy-signal/compare/v0.6.0...v0.6.1) (2026-11-15)
 
 
