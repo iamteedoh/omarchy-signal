@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/iamteedoh/omarchy-signal/compare/v0.7.0...v0.7.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* isolate link preview workers and clean up outgoing preview images ([#55](https://github.com/iamteedoh/omarchy-signal/issues/55)) ([f003ca2](https://github.com/iamteedoh/omarchy-signal/commit/f003ca20f5eeacc54e60fe5856b2eef5bb9e5e1b))
+
 ## [0.7.0](https://github.com/iamteedoh/omarchy-signal/compare/v0.6.1...v0.7.0) (2026-12-01)
 
 
