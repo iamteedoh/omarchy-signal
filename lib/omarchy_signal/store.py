@@ -197,7 +197,7 @@ class Store:
         self.db.execute("UPDATE conversations SET blocked = ? WHERE key = ?", (1 if blocked else 0, key))
 
     def edit_message(self, conversation_key: str, ts: int, body: str) -> bool:
-        cur = self.db.execute("UPDATE messages SET body = ?, edited = 1 WHERE conversation = ? AND ts = ? AND outgoing = 1",
+        cur = self.db.execute("UPDATE messages SET body = ?, edited = 1, previews = '[]' WHERE conversation = ? AND ts = ? AND outgoing = 1",
                               (clean_text(body), conversation_key, ts))
         return cur.rowcount > 0
 
@@ -596,3 +596,27 @@ class Store:
     def clear_history(self) -> None:
         self.db.execute("DELETE FROM messages")
         self.db.execute("UPDATE conversations SET unread = 0, last_preview = ''")
+
+    def referenced_preview_paths(self) -> set[str]:
+        """Local file paths currently referenced by stored message previews or attachments."""
+        paths: set[str] = set()
+        for row in self.db.execute(
+            "SELECT previews, attachments FROM messages "
+            "WHERE (previews != '[]' AND previews != '') OR (attachments != '[]' AND attachments != '')"
+        ):
+            for col in ("previews", "attachments"):
+                try:
+                    raw = json.loads(row[col])
+                except ValueError:
+                    continue
+                if not isinstance(raw, list):
+                    continue
+                for item in raw:
+                    if not isinstance(item, dict):
+                        continue
+                    target = item.get("image") if col == "previews" else item
+                    if isinstance(target, dict):
+                        p = target.get("path")
+                        if isinstance(p, str) and p:
+                            paths.add(p)
+        return paths

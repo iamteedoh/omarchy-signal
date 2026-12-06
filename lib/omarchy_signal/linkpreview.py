@@ -26,12 +26,17 @@ Any failure returns ``None`` and the message is sent without a preview.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import html
 import http.client
 import ipaddress
+import json
 import os
+import signal
 import socket
 import ssl
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -47,6 +52,7 @@ BUDGET_S = 7.5        # page and picture together; the picture gets whatever the
 MAX_HTML = 512 * 1024
 MAX_IMAGE = 2 * 1024 * 1024
 MAX_REDIRECTS = 3
+MAX_WORKER_STDOUT = 64 * 1024
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) omarchy-signal link preview"
 
 IMAGE_TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
@@ -132,7 +138,14 @@ def _get(url: str, accept: str, limit: int, opener=None, timeout: float = TIMEOU
         if rem <= 0:
             raise PreviewError("out of time")
         host, path = _check_url(url)
-        conn = opener(host) if opener else _PinnedHTTPS(host, _resolve(host), rem)
+        if opener:
+            conn = opener(host)
+        else:
+            ip = _resolve(host)
+            rem = min(timeout, deadline - time.monotonic())
+            if rem <= 0:
+                raise PreviewError("out of time")
+            conn = _PinnedHTTPS(host, ip, rem)
         try:
             conn.request("GET", path, headers={"User-Agent": USER_AGENT, "Accept": accept,
                                                "Accept-Encoding": "identity"})
@@ -154,9 +167,13 @@ def _get(url: str, accept: str, limit: int, opener=None, timeout: float = TIMEOU
             want = cap if is_html else cap + 1
             chunks: list[bytes] = []
             total = 0
+            sock = getattr(conn, "sock", None)
             while total < want:
-                if time.monotonic() >= deadline:
+                left = deadline - time.monotonic()
+                if left <= 0:
                     raise PreviewError("out of time")
+                if sock is not None and hasattr(sock, "settimeout"):
+                    sock.settimeout(left)
                 part = resp.read(min(CHUNK_SIZE, want - total))
                 if not part:
                     break
@@ -279,3 +296,111 @@ def fetch(url: str, image_dir: Path, *, opener=None, budget: float = BUDGET_S) -
         return preview
     except (PreviewError, OSError, http.client.HTTPException, ValueError, UnicodeError):
         return None
+
+
+async def fetch_isolated(url: str, image_dir: Path, *, budget: float = BUDGET_S,
+                         timeout: float | None = None, cmd: list[str] | None = None) -> LinkPreview | None:
+    """Run :func:`fetch` in a dedicated child process group bounded by one
+    wall-clock deadline. Blocking DNS or socket reads past the deadline are
+    terminated with ``SIGKILL`` and reaped so no bridge worker stays occupied."""
+    wall = (budget + 0.5) if timeout is None else max(0.05, timeout)
+    deadline = time.monotonic() + wall
+    lib_dir = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = lib_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    argv = cmd or [sys.executable, "-B", "-m", "omarchy_signal.linkpreview", "--", url, str(image_dir), f"{budget:.3f}"]
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+        env=env,
+    )
+    assert proc.stdout is not None
+    out = bytearray()
+    finished = False
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=left)
+            if not chunk:
+                break
+            out += chunk
+            if len(out) > MAX_WORKER_STDOUT:
+                return None
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        rc = await asyncio.wait_for(proc.wait(), timeout=left)
+        finished = True
+        if rc != 0 or not out.strip():
+            return None
+        data = json.loads(out.decode("utf-8", "replace"))
+        if not isinstance(data, dict):
+            return None
+        p_url = data.get("url")
+        title = data.get("title")
+        desc = data.get("description", "")
+        img_path = data.get("image_path", "")
+        img_type = data.get("image_type", "")
+        if not all(isinstance(v, str) for v in (p_url, title, desc, img_path, img_type)):
+            return None
+        if p_url != url or not title:
+            return None
+        if img_path:
+            base = image_dir.resolve()
+            cand = Path(img_path)
+            try:
+                real = cand.resolve(strict=True)
+            except OSError:
+                img_path, img_type = "", ""
+            else:
+                if cand.is_symlink() or real.parent != base or not real.is_file() or img_type not in IMAGE_TYPES:
+                    img_path, img_type = "", ""
+                else:
+                    img_path = str(real)
+        else:
+            img_type = ""
+        return LinkPreview(url=p_url, title=title, description=desc, image_path=img_path, image_type=img_type)
+    except (asyncio.TimeoutError, ValueError, OSError):
+        return None
+    finally:
+        if not finished:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError, OSError):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+
+def _worker_main(argv: list[str]) -> int:
+    if len(argv) >= 4 and argv[0] == "--":
+        argv = argv[1:]
+    if len(argv) != 3:
+        return 2
+    url, out_dir, raw_budget = argv
+    try:
+        budget = max(0.05, min(BUDGET_S, float(raw_budget)))
+    except ValueError:
+        return 2
+    pv = fetch(url, Path(out_dir), budget=budget)
+    if pv is not None:
+        sys.stdout.write(json.dumps({
+            "url": pv.url,
+            "title": pv.title,
+            "description": pv.description,
+            "image_path": pv.image_path,
+            "image_type": pv.image_type,
+        }))
+        sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_worker_main(sys.argv[1:]))

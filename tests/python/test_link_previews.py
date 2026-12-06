@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -279,6 +280,106 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(linkpreview.first_link("see http://a.example and https://b.example/x."), "https://b.example/x")
         self.assertEqual(linkpreview.first_link("nothing"), "")
 
+    def test_chunk_read_tightens_socket_timeout(self):
+        seen_timeouts = []
+
+        class FakeSock:
+            def settimeout(self, t):
+                seen_timeouts.append(t)
+
+        body = b"<html><head><title>Hi</title></head></html>" + b"a" * (linkpreview.CHUNK_SIZE * 2)
+        resp = FakeResponse(200, "text/html", body)
+
+        class Conn:
+            sock = FakeSock()
+
+            def request(self, *a, **k):
+                pass
+
+            def getresponse(self):
+                return resp
+
+            def close(self):
+                pass
+
+        now = [100.0]
+
+        def clock():
+            t = now[0]
+            now[0] += 0.25
+            return t
+
+        with mock.patch.object(linkpreview.time, "monotonic", clock):
+            pv = linkpreview.fetch("https://example.com/", self.dir, opener=lambda h: Conn(), budget=7.5)
+        self.assertEqual(pv.title, "Hi")
+        self.assertGreaterEqual(len(seen_timeouts), 2)
+        self.assertTrue(all(b < a for a, b in zip(seen_timeouts, seen_timeouts[1:])))
+
+
+class IsolatedWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_blocking_worker_is_sigkilled_at_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp) / "job"
+            job_dir.mkdir()
+            pid_file = job_dir / "worker.pid"
+            child_pid_file = job_dir / "child.pid"
+            # Spawn a descendant holding stdout open while the leader exits, verifying
+            # the entire process group is SIGKILLed at the deadline.
+            script = (
+                "import os, subprocess, sys, time; "
+                f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+                "p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(60)']); "
+                f"open({str(child_pid_file)!r}, 'w').write(str(p.pid))"
+            )
+            res = await linkpreview.fetch_isolated(
+                "https://slow.example/", job_dir, budget=0.2, timeout=0.35,
+                cmd=[sys.executable, "-B", "-c", script],
+            )
+            self.assertIsNone(res)
+            self.assertTrue(child_pid_file.is_file())
+            for f in (pid_file, child_pid_file):
+                pid = int(f.read_text().strip())
+                dead = False
+                for _ in range(50):
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        dead = True
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(dead, f"process {pid} ({f.name}) still alive after deadline")
+
+    async def test_worker_overflow_is_killed_and_bad_paths_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp) / "job"
+            job_dir.mkdir()
+            # Worker emitting more than MAX_WORKER_STDOUT is killed and returns None.
+            flood = "import sys; sys.stdout.write('x' * 200000); sys.stdout.flush()"
+            res = await linkpreview.fetch_isolated(
+                "https://flood.example/", job_dir, budget=1.0, timeout=2.0,
+                cmd=[sys.executable, "-B", "-c", flood],
+            )
+            self.assertIsNone(res)
+
+            # Worker returning an image path outside job_dir has image_path stripped.
+            outside = Path(tmp) / "secret.png"
+            outside.write_bytes(PNG)
+            payload = json.dumps({
+                "url": "https://ok.example/", "title": "Ok", "description": "",
+                "image_path": str(outside), "image_type": "image/png",
+            })
+            res2 = await linkpreview.fetch_isolated(
+                "https://ok.example/", job_dir, budget=1.0, timeout=2.0,
+                cmd=[sys.executable, "-B", "-c", f"print({payload!r})"],
+            )
+            self.assertIsNotNone(res2)
+            self.assertEqual(res2.title, "Ok")
+            self.assertEqual(res2.image_path, "")
+
+            # Real module entry point rejects refused URLs cleanly with exit 0 and no output.
+            res3 = await linkpreview.fetch_isolated("http://not-https.example/", job_dir, budget=1.0, timeout=3.0)
+            self.assertIsNone(res3)
+
 
 class BridgePreviewTests(unittest.IsolatedAsyncioTestCase):
     async def _client(self, h, on_event=None):
@@ -288,7 +389,7 @@ class BridgePreviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_off_sends_no_preview_and_fetches_nothing(self):
         async with BridgeHarness() as h:
             c, _ = await self._client(h)
-            with mock.patch.object(linkpreview, "fetch") as fetch:
+            with mock.patch.object(linkpreview, "fetch_isolated", new=mock.AsyncMock()) as fetch:
                 await c.request("send", conversation="number:+15550002222", text="see https://example.com/post")
             fetch.assert_not_called()
             sent = [s for s in h.sent() if s["method"] == "send"][-1]["params"]
@@ -300,39 +401,158 @@ class BridgePreviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_on_attaches_the_preview(self):
         async with BridgeHarness(link_previews=True) as h:
             c, _ = await self._client(h)
-            img = h.paths.attachments_dir / "outgoing-previews" / "preview-tmp.png"
-            img.parent.mkdir(parents=True, exist_ok=True)
-            img.write_bytes(PNG)
-            fake = linkpreview.LinkPreview(url="https://example.com/post", title="Post", description="About",
-                                           image_path=str(img), image_type="image/png")
-            with mock.patch.object(linkpreview, "fetch", return_value=fake) as fetch:
+            created_img = []
+
+            async def fake_fetch(url, job_dir, **kw):
+                img = job_dir / "preview-tmp.png"
+                img.write_bytes(PNG)
+                created_img.append(img)
+                return linkpreview.LinkPreview(url=url, title="Post", description="About",
+                                               image_path=str(img), image_type="image/png")
+
+            with mock.patch.object(linkpreview, "fetch_isolated", side_effect=fake_fetch) as fetch:
                 res = await c.request("send", conversation="number:+15550002222", text="see https://example.com/post.")
             self.assertEqual(fetch.call_args[0][0], "https://example.com/post")
             sent = [s for s in h.sent() if s["method"] == "send"][-1]["params"]
             self.assertEqual((sent["previewUrl"], sent["previewTitle"], sent["previewDescription"]),
                              ("https://example.com/post", "Post", "About"))
-            self.assertEqual(sent["previewImage"], str(img))
+            self.assertEqual(sent["previewImage"], str(created_img[0]))
             hist = await c.request("history", conversation="number:+15550002222")
             pv = hist[-1]["previews"][0]
             self.assertEqual(pv["title"], "Post")
             kept = Path(pv["image"]["path"])
             self.assertEqual(kept, h.paths.attachments_dir / f"preview-{res['ts']}.png")
             self.assertTrue(kept.is_file())
-            self.assertFalse(img.exists())
+            self.assertFalse(created_img[0].exists())
+            self.assertFalse(created_img[0].parent.exists())
+            await c.close()
+
+    async def test_history_disabled_never_persists_preview_image(self):
+        async with BridgeHarness(link_previews=True, history_enabled=False) as h:
+            c, _ = await self._client(h)
+            staged_dirs = []
+
+            async def fake_fetch(url, job_dir, **kw):
+                staged_dirs.append(job_dir)
+                img = job_dir / "preview-tmp.png"
+                img.write_bytes(PNG)
+                return linkpreview.LinkPreview(url=url, title="Post", description="About",
+                                               image_path=str(img), image_type="image/png")
+
+            with mock.patch.object(linkpreview, "fetch_isolated", side_effect=fake_fetch):
+                res = await c.request("send", conversation="number:+15550002222", text="see https://example.com/post")
+            self.assertEqual(res["status"], "sent")
+            # signal-cli still received the transient image during send, staged under run_dir.
+            sent = [s for s in h.sent() if s["method"] == "send"][-1]["params"]
+            self.assertIn("previewImage", sent)
+            self.assertTrue(str(staged_dirs[0]).startswith(str(h.paths.run_dir)))
+            # Nothing was written to attachments_dir, and the transient job dir is gone.
+            self.assertFalse(staged_dirs[0].exists())
+            leftover = list(h.paths.attachments_dir.glob("preview-*")) if h.paths.attachments_dir.exists() else []
+            self.assertEqual(leftover, [])
+            hist = await c.request("history", conversation="number:+15550002222")
+            self.assertIsNone(hist[-1]["previews"][0]["image"])
+            await c.close()
+
+    async def test_deletions_edit_prune_and_clear_remove_preview_images(self):
+        async with BridgeHarness(link_previews=True) as h:
+            c, _ = await self._client(h)
+
+            async def send_with_preview(conv, url):
+                async def fake_fetch(u, job_dir, **kw):
+                    img = job_dir / "preview-tmp.png"
+                    img.write_bytes(PNG)
+                    return linkpreview.LinkPreview(url=u, title="T", image_path=str(img), image_type="image/png")
+                with mock.patch.object(linkpreview, "fetch_isolated", side_effect=fake_fetch):
+                    res = await c.request("send", conversation=conv, text=url)
+                p = h.paths.attachments_dir / f"preview-{res['ts']}.png"
+                self.assertTrue(p.is_file())
+                return res["ts"], p
+
+            # 1. deleteLocal removes the preview image.
+            ts1, p1 = await send_with_preview("number:+15550002222", "https://example.com/1")
+            await c.request("deleteLocal", conversation="number:+15550002222", ts=ts1)
+            self.assertFalse(p1.exists())
+
+            # 2. delete (for everyone) removes the preview image.
+            ts2, p2 = await send_with_preview("number:+15550002222", "https://example.com/2")
+            await c.request("delete", conversation="number:+15550002222", ts=ts2)
+            self.assertFalse(p2.exists())
+
+            # 3. edit clears previews and removes the preview image.
+            ts3, p3 = await send_with_preview("number:+15550002222", "https://example.com/3")
+            await c.request("edit", conversation="number:+15550002222", ts=ts3, text="no link anymore")
+            self.assertFalse(p3.exists())
+
+            # 4. deleteConversation removes preview images for that conversation only.
+            _, p4 = await send_with_preview("number:+15550002222", "https://example.com/4")
+            _, p5 = await send_with_preview("number:+15550003333", "https://example.com/5")
+            await c.request("deleteConversation", conversation="number:+15550002222")
+            self.assertFalse(p4.exists())
+            self.assertTrue(p5.is_file())
+
+            # 5. Retention pruning removes preview images of pruned messages.
+            ts6, p6 = await send_with_preview("number:+15550003333", "https://example.com/6")
+            h.bridge.store.db.execute("UPDATE messages SET ts = 1000 WHERE ts = ?", (ts6,))
+            h.bridge.cfg.history_retain_days = 1
+            self.assertEqual(h.bridge.prune_now(), 1)
+            self.assertFalse(p6.exists())
+            self.assertTrue(p5.is_file())
+
+            # 6. clearHistory removes all remaining preview images.
+            await c.request("clearHistory")
+            self.assertFalse(p5.exists())
+
+            # 7. A preview file reused as a regular attachment is preserved when the preview message is deleted.
+            ts7, p7 = await send_with_preview("number:+15550002222", "https://example.com/7")
+            with mock.patch("omarchy_signal.bridge.safe_attachment_path", return_value=p7):
+                await c.request("send", conversation="number:+15550002222", text="re-sending", attachments=[str(p7)])
+            await c.request("deleteLocal", conversation="number:+15550002222", ts=ts7)
+            self.assertTrue(p7.is_file())
+
+            # 8. Staging failure falls back to sending without a preview.
+            with mock.patch("omarchy_signal.bridge.tempfile.mkdtemp", side_effect=OSError("no space")):
+                res8 = await c.request("send", conversation="number:+15550002222", text="https://example.com/8")
+            self.assertEqual(res8["status"], "sent")
+
+            # 9. _sweep_outgoing_previews skips in-flight active job dirs.
+            active_job = h.paths.attachments_dir / "outgoing-previews" / "job-active"
+            active_job.mkdir(parents=True, exist_ok=True)
+            h.bridge._active_preview_jobs.add(active_job)
+            try:
+                h.bridge._sweep_outgoing_previews()
+                self.assertTrue(active_job.is_dir())
+            finally:
+                h.bridge._active_preview_jobs.discard(active_job)
+                h.bridge._sweep_outgoing_previews()
+            self.assertFalse(active_job.exists())
             await c.close()
 
     async def test_slow_site_does_not_hold_the_message(self):
         async with BridgeHarness(link_previews=True) as h:
             c, _ = await self._client(h)
-            h.bridge.PREVIEW_BUDGET_S = 0.2
+            h.bridge.PREVIEW_BUDGET_S = 0.25
+            pid_file = h.paths.attachments_dir / "slow-worker.pid"
+            orig_fetch = linkpreview.fetch_isolated
 
-            def slow(*a, **k):
-                import time
-                time.sleep(1)
-            with mock.patch.object(linkpreview, "fetch", side_effect=slow):
+            async def hanging_fetch(url, job_dir, *, budget=0.2, timeout=0.25):
+                script = (
+                    f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+                    "time.sleep(60)"
+                )
+                return await orig_fetch(url, job_dir, budget=budget, timeout=timeout,
+                                        cmd=[sys.executable, "-B", "-c", script])
+
+            with mock.patch.object(linkpreview, "fetch_isolated", side_effect=hanging_fetch):
                 res = await c.request("send", conversation="number:+15550002222", text="https://slow.example/")
             self.assertEqual(res["status"], "sent")
             self.assertNotIn("previewUrl", [s for s in h.sent() if s["method"] == "send"][-1]["params"])
+            pid = int(pid_file.read_text().strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+            # And the per-invocation job dir was removed.
+            tmp_root = h.paths.attachments_dir / "outgoing-previews"
+            self.assertEqual(list(tmp_root.iterdir()) if tmp_root.exists() else [], [])
             await c.close()
 
     async def test_received_preview_reaches_history(self):
@@ -354,20 +574,26 @@ class BridgePreviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_expiry_removes_preview_images_and_startup_sweeps_temp(self):
         async with BridgeHarness(link_previews=True) as h:
             c, _ = await self._client(h)
-            # Stale temp file in outgoing-previews is swept on startup cleanup.
+            # Stale temp file and job dir in outgoing-previews are swept on startup cleanup.
             stale = h.paths.attachments_dir / "outgoing-previews" / "preview-stale.png"
             stale.parent.mkdir(parents=True, exist_ok=True)
             stale.write_bytes(PNG)
+            stale_job = h.paths.run_dir / "outgoing-previews" / "job-stale"
+            stale_job.mkdir(parents=True, exist_ok=True)
+            (stale_job / "preview-x.png").write_bytes(PNG)
             h.bridge._sweep_outgoing_previews()
             self.assertFalse(stale.exists())
+            self.assertFalse(stale_job.exists())
 
             # Outgoing expiring message's copied preview picture is removed on expiry.
-            out_tmp = h.paths.attachments_dir / "outgoing-previews" / "preview-out.png"
-            out_tmp.write_bytes(PNG)
-            fake = linkpreview.LinkPreview(url="https://example.com/exp", title="Exp",
-                                           image_path=str(out_tmp), image_type="image/png")
+            async def fake_fetch(url, job_dir, **kw):
+                out_tmp = job_dir / "preview-out.png"
+                out_tmp.write_bytes(PNG)
+                return linkpreview.LinkPreview(url=url, title="Exp",
+                                               image_path=str(out_tmp), image_type="image/png")
+
             h.bridge.store.set_expiration("number:+15550002222", 60)
-            with mock.patch.object(linkpreview, "fetch", return_value=fake):
+            with mock.patch.object(linkpreview, "fetch_isolated", side_effect=fake_fetch):
                 res = await c.request("send", conversation="number:+15550002222", text="https://example.com/exp")
             out_kept = h.paths.attachments_dir / f"preview-{res['ts']}.png"
             self.assertTrue(out_kept.is_file())

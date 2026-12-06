@@ -30,6 +30,7 @@ import signal
 import socket
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -239,12 +240,16 @@ class Bridge:
         self.started_at = time.time()
         self.calls = CallManager(self)
         self.supervisor.on_exit = self.calls.on_stopped
+        self._preview_slots = asyncio.Semaphore(2)
+        self._active_preview_jobs: set[Path] = set()
 
     # -- lifecycle ---------------------------------------------------------
 
     async def run(self) -> None:
         self.paths.ensure()
         self._sweep_outgoing_previews()
+        if self.cfg.history_enabled:
+            self._gc_own_preview_images()
         sock_path = self.paths.socket
         if sock_path.exists():
             if await self._socket_alive(sock_path):
@@ -321,11 +326,17 @@ class Bridge:
 
     async def _prune_loop(self) -> None:
         while True:
-            if self.cfg.history_retain_days > 0:
-                n = self.store.prune(self.cfg.history_retain_days)
-                if n:
-                    log.info("pruned %d old messages", n)
+            self.prune_now()
             await asyncio.sleep(3600)
+
+    def prune_now(self) -> int:
+        if self.cfg.history_retain_days <= 0:
+            return 0
+        n = self.store.prune(self.cfg.history_retain_days)
+        if n:
+            self._gc_own_preview_images()
+            log.info("pruned %d old messages", n)
+        return n
 
     async def _expire_loop(self) -> None:
         """Disappearing messages: delete each one when its timer runs out (the
@@ -342,45 +353,65 @@ class Bridge:
 
     async def expire_now(self) -> int:
         gone = self.store.expire()
+        had_outgoing = False
         for m in gone:
             if not m.outgoing:
                 self._remove_received_files(m.attachments)
                 self._remove_received_files([pv.image for pv in m.previews if pv.image])
             else:
-                self._remove_own_preview_images(m.previews)
+                had_outgoing = True
             conv = self.store.conversation(m.conversation)
             await self._broadcast("removed", {"conversation": m.conversation, "ts": m.ts, "sender": m.sender,
                                               "outgoing": m.outgoing, "expired": True,
                                               "preview": conv.last_preview if conv else ""})
+        if had_outgoing:
+            self._gc_own_preview_images()
         if gone:
             log.info("%d disappearing message(s) expired", len(gone))
             await self._broadcast("unread", {"total": self.store.total_unread()})
         return len(gone)
 
-    def _remove_own_preview_images(self, previews: list[Preview]) -> None:
-        """Delete local preview picture copies the bridge stored for outgoing
-        messages, and only those (preview-* inside our attachments directory)."""
-        base = self.paths.attachments_dir.resolve()
-        for pv in previews:
-            if not pv.image or not pv.image.path:
+    def _gc_own_preview_images(self) -> None:
+        """Delete bridge-owned outgoing preview copies (preview-* directly in
+        attachments_dir) that are no longer referenced by any stored message."""
+        base = self.paths.attachments_dir
+        if not base.is_dir():
+            return
+        base_resolved = base.resolve()
+        keep: set[Path] = set()
+        if self.cfg.history_enabled:
+            for p in self.store.referenced_preview_paths():
+                try:
+                    keep.add(Path(p).resolve(strict=True))
+                except OSError:
+                    continue
+        for item in base.iterdir():
+            if not item.name.startswith("preview-") or item.is_symlink() or not item.is_file():
                 continue
             try:
-                real = Path(pv.image.path).resolve(strict=True)
+                real = item.resolve(strict=True)
             except OSError:
                 continue
-            if real.parent == base and real.name.startswith("preview-") and real.is_file():
+            if real.parent == base_resolved and real not in keep:
                 with contextlib.suppress(OSError):
                     real.unlink()
 
     def _sweep_outgoing_previews(self) -> None:
-        """Drop stale temp files left by a timed-out or crashed preview fetch."""
-        tmp = self.paths.attachments_dir / "outgoing-previews"
-        if not tmp.is_dir():
-            return
-        for item in tmp.iterdir():
-            if item.name.startswith("preview-") and item.is_file() and not item.is_symlink():
-                with contextlib.suppress(OSError):
-                    item.unlink()
+        """Drop stale temp dirs and files left by a timed-out or crashed preview fetch."""
+        active = {p.resolve() for p in self._active_preview_jobs if p.exists()}
+        for root in (self.paths.attachments_dir / "outgoing-previews", self.paths.run_dir / "outgoing-previews"):
+            if not root.is_dir():
+                continue
+            for item in root.iterdir():
+                if item.is_symlink():
+                    continue
+                if item.name.startswith("job-") and item.is_dir():
+                    if item.resolve() in active:
+                        continue
+                    shutil.rmtree(item, ignore_errors=True)
+                elif item.name.startswith("preview-") and item.is_file():
+                    with contextlib.suppress(OSError):
+                        item.unlink()
 
     def _remove_received_files(self, attachments: list[Attachment]) -> None:
         """Delete files signal-cli downloaded for a received message, and only
@@ -478,6 +509,8 @@ class Bridge:
             muted = self.store.conversation(conv.key)
             is_new = self.store.add_event_message(ev, count_unread=True)
             if not is_new:
+                if ev.edit_target_ts:
+                    self._gc_own_preview_images()
                 return
             # Every message states its conversation's disappearing timer. Follow
             # it, so a timer set on the phone or by the other person also governs
@@ -512,7 +545,11 @@ class Bridge:
                                                    "sender": ev.sender.key if ev.sender else "", "emoji": ev.emoji,
                                                    "removed": ev.reaction_removed})
         elif ev.kind == "remote_delete":
+            victim = self.store.message(ev.conversation.key, ev.delete_target_ts)
             if self.store.apply_remote_delete(ev):
+                if victim and not victim.outgoing and ev.sender and victim.sender == ev.sender.key:
+                    self._remove_received_files([pv.image for pv in victim.previews if pv.image])
+                self._gc_own_preview_images()
                 await self._broadcast("deleted", {"conversation": ev.conversation.key, "ts": ev.delete_target_ts})
         elif ev.kind == "read_sync":
             if self.store.mark_read(ev.conversation.key):
@@ -813,47 +850,69 @@ class Bridge:
             params.update(self._target_params(rec))
         if paths:
             params["attachments"] = paths
-        preview = await self._link_preview(text) if not paths else None
-        if preview is not None:
-            params["previewUrl"] = preview.url
-            params["previewTitle"] = preview.title
-            if preview.description:
-                params["previewDescription"] = preview.description
-            if preview.image_path:
-                params["previewImage"] = preview.image_path
-        quote_ts = p.get("quoteTs", 0)
-        if quote_ts > 0:
-            quote_author = p.get("quoteAuthor", "")
+        preview: linkpreview.LinkPreview | None = None
+        preview_job_dir: Path | None = None
+        if not paths and self.cfg.link_previews and linkpreview.first_link(text):
+            # When history is disabled, stage the transient upload file on run_dir
+            # (normally tmpfs) and delete it right after send. Any staging failure
+            # falls back to sending without a preview.
+            stage_root = (self.paths.attachments_dir if self.cfg.history_enabled else self.paths.run_dir) / "outgoing-previews"
             try:
-                qa = parse_conversation_key(quote_author)
-            except InvalidRecipient:
-                qa = None
-            if qa is not None and qa.kind in ("number", "uuid"):
-                params["quoteTimestamp"] = quote_ts
-                params["quoteAuthor"] = qa.value
-                params["quoteMessage"] = clean_text(p.get("quoteText", ""), max_length=2000, single_line=True)
+                stage_root.mkdir(parents=True, exist_ok=True)
+                os.chmod(stage_root, 0o700)
+                preview_job_dir = Path(tempfile.mkdtemp(prefix="job-", dir=stage_root))
+                os.chmod(preview_job_dir, 0o700)
+                self._active_preview_jobs.add(preview_job_dir)
+            except OSError:
+                log.info("cannot stage link preview; sending without one")
+                if preview_job_dir is not None:
+                    self._active_preview_jobs.discard(preview_job_dir)
+                    shutil.rmtree(preview_job_dir, ignore_errors=True)
+                    preview_job_dir = None
         try:
+            if preview_job_dir is not None:
+                preview = await self._link_preview(text, preview_job_dir)
+            if preview is not None:
+                params["previewUrl"] = preview.url
+                params["previewTitle"] = preview.title
+                if preview.description:
+                    params["previewDescription"] = preview.description
+                if preview.image_path:
+                    params["previewImage"] = preview.image_path
+            quote_ts = p.get("quoteTs", 0)
+            if quote_ts > 0:
+                quote_author = p.get("quoteAuthor", "")
+                try:
+                    qa = parse_conversation_key(quote_author)
+                except InvalidRecipient:
+                    qa = None
+                if qa is not None and qa.kind in ("number", "uuid"):
+                    params["quoteTimestamp"] = quote_ts
+                    params["quoteAuthor"] = qa.value
+                    params["quoteMessage"] = clean_text(p.get("quoteText", ""), max_length=2000, single_line=True)
             result = await self.supervisor.call("send", params, timeout=120)
-        except BaseException:
+            ts = int(result.get("timestamp", 0)) if isinstance(result, dict) else 0
+            if ts <= 0:
+                ts = int(time.time() * 1000)
+            failures = []
+            if isinstance(result, dict) and isinstance(result.get("results"), list):
+                for r in result["results"]:
+                    if isinstance(r, dict) and r.get("type") not in (None, "SUCCESS"):
+                        failures.append(str(r.get("type")))
+            atts = []
+            for path in paths:
+                pth = Path(path)
+                atts.append(Attachment(id="", content_type=_guess_mime(pth), filename=pth.name,
+                                       size=pth.stat().st_size, path=str(pth)))
+            status = "failed" if failures and len(failures) >= max(1, len(result.get("results", [1]))) else "sent"
+            sent_previews = [self._keep_preview(preview, ts)] if preview is not None else []
+        finally:
             if preview is not None and preview.image_path:
                 with contextlib.suppress(OSError):
                     os.unlink(preview.image_path)
-            raise
-        ts = int(result.get("timestamp", 0)) if isinstance(result, dict) else 0
-        if ts <= 0:
-            ts = int(time.time() * 1000)
-        failures = []
-        if isinstance(result, dict) and isinstance(result.get("results"), list):
-            for r in result["results"]:
-                if isinstance(r, dict) and r.get("type") not in (None, "SUCCESS"):
-                    failures.append(str(r.get("type")))
-        atts = []
-        for path in paths:
-            pth = Path(path)
-            atts.append(Attachment(id="", content_type=_guess_mime(pth), filename=pth.name,
-                                   size=pth.stat().st_size, path=str(pth)))
-        status = "failed" if failures and len(failures) >= max(1, len(result.get("results", [1]))) else "sent"
-        sent_previews = [self._keep_preview(preview, ts)] if preview is not None else []
+            if preview_job_dir is not None:
+                self._active_preview_jobs.discard(preview_job_dir)
+                shutil.rmtree(preview_job_dir, ignore_errors=True)
         conv = self.store.conversation(rec.key)
         self.store.add_outgoing(rec, ts, f"number:{account}", text, atts, status=status,
                                 quote_text=params.get("quoteMessage", ""), quote_author=p.get("quoteAuthor", ""),
@@ -870,37 +929,55 @@ class Bridge:
     PREVIEW_BUDGET_S = 8.0    # a little over linkpreview.BUDGET_S, so the fetch ends on its own first
 
     def _keep_preview(self, preview: "linkpreview.LinkPreview", ts: int) -> Preview:
-        """The card stored with a message we sent. signal-cli keeps no copy of
-        an outgoing preview picture, so the fetched file moves next to the
-        attachments, where the chat window can show it."""
+        """The card stored with a message we sent. When history is enabled, the
+        fetched picture moves next to the attachments so the chat window can
+        show it; when history is off, no copy is kept on disk."""
         image = None
         if preview.image_path:
             src = Path(preview.image_path)
-            dest = self.paths.attachments_dir / f"preview-{ts}{src.suffix}"
-            try:
-                os.replace(src, dest)
-                os.chmod(dest, 0o600)
-                image = Attachment(id="", content_type=preview.image_type, filename=dest.name,
-                                   size=dest.stat().st_size, path=str(dest))
-            except OSError:
+            if not self.cfg.history_enabled:
                 with contextlib.suppress(OSError):
                     src.unlink()
+            else:
+                dest = self.paths.attachments_dir / f"preview-{ts}{src.suffix}"
+                try:
+                    os.replace(src, dest)
+                    os.chmod(dest, 0o600)
+                    image = Attachment(id="", content_type=preview.image_type, filename=dest.name,
+                                       size=dest.stat().st_size, path=str(dest))
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        src.unlink()
         return Preview(url=preview.url, title=preview.title, description=preview.description, image=image)
 
-    async def _link_preview(self, text: str) -> "linkpreview.LinkPreview | None":
+    async def _link_preview(self, text: str, job_dir: Path) -> "linkpreview.LinkPreview | None":
         """The preview for the first https link in ``text``, when the setting is
-        on. Bounded in time: a slow or broken site sends the message without one."""
+        on. Runs in a dedicated child process group killed at the deadline so
+        blocking DNS or socket reads can never outlive the budget."""
         if not self.cfg.link_previews:
             return None
         url = linkpreview.first_link(text)
         if not url:
             return None
+        deadline = time.monotonic() + self.PREVIEW_BUDGET_S
+        acquired = False
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(linkpreview.fetch, url, self.paths.attachments_dir / "outgoing-previews"), self.PREVIEW_BUDGET_S)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            await asyncio.wait_for(self._preview_slots.acquire(), timeout=left)
+            acquired = True
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            return await linkpreview.fetch_isolated(
+                url, job_dir, budget=min(linkpreview.BUDGET_S, left), timeout=left)
         except (asyncio.TimeoutError, Exception):  # noqa: BLE001 - never let a preview stop a send
             log.info("no link preview for this message")
             return None
+        finally:
+            if acquired:
+                self._preview_slots.release()
 
     async def op_deleteLocal(self, p: dict) -> dict:
         """Remove one message from this computer only ("delete for me"). Any
@@ -912,6 +989,7 @@ class Bridge:
             parse_conversation_key(sender)                 # a key, not free text
         removed = self.store.forget_message(rec.key, p["ts"], sender)
         if removed:
+            self._gc_own_preview_images()
             await self._broadcast("removed", {"conversation": rec.key, "ts": p["ts"], "sender": sender})
             await self._broadcast("unread", {"total": self.store.total_unread(), "conversation": rec.key})
         return {"removed": removed}
@@ -922,6 +1000,8 @@ class Bridge:
         comes back by itself if another message arrives in it."""
         rec = parse_conversation_key(p["conversation"])
         count = self.store.forget_conversation(rec.key)
+        if count:
+            self._gc_own_preview_images()
         await self._broadcast("conversationRemoved", {"conversation": rec.key, "messages": count})
         await self._broadcast("unread", {"total": self.store.total_unread()})
         return {"removed": True, "messages": count}
@@ -1117,6 +1197,7 @@ class Bridge:
             params.update(self._target_params(rec))
         await self.supervisor.call("remoteDelete", params, timeout=60)
         self.store.delete_own(rec.key, p["ts"])
+        self._gc_own_preview_images()
         await self._broadcast("deleted", {"conversation": rec.key, "ts": p["ts"]})
         return {"deleted": True}
 
@@ -1138,6 +1219,7 @@ class Bridge:
             params.update(self._target_params(rec))
         await self.supervisor.call("send", params, timeout=120)
         self.store.edit_message(rec.key, p["ts"], text)
+        self._gc_own_preview_images()
         await self._broadcast("edited", {"conversation": rec.key, "ts": p["ts"], "text": text})
         return {"edited": True}
 
@@ -1305,6 +1387,8 @@ class Bridge:
 
     async def op_clearHistory(self, p: dict) -> dict:
         self.store.clear_history()
+        self._gc_own_preview_images()
+        self._sweep_outgoing_previews()
         await self._broadcast("unread", {"total": 0})
         return {"cleared": True}
 
