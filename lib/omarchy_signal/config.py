@@ -131,6 +131,7 @@ class Config:
     update_check: bool = True              # ask the plugin's git remote once a day whether a newer release exists
     save_dir: str = "~/Downloads"          # where "save" puts received attachments
     save_recordings: bool = True           # save recorded audio/video messages locally once recording stops
+    recordings_per_contact_folder: bool = True  # place saved clips in a per-contact subfolder under the default folder
     mute_scrub_audio: bool = False         # silence audio preview while scrubbing trim handles
     recordings_dir: str = "~/Signal Recordings"        # legacy shared fallback folder
     audio_recordings_dir: str = "~/Signal Recordings"  # default folder for saved audio recordings
@@ -245,6 +246,8 @@ SETTINGS: list[dict] = [
      "help": "Folder used by the attachment menu's save action"},
     {"section": "Chats & media", "key": "save_recordings", "label": "Save recorded audio & video", "type": "bool",
      "help": "Save recorded voice and video clips locally once recording stops (trimmed clips save as new files)"},
+    {"section": "Chats & media", "key": "recordings_per_contact_folder", "label": "Folder per contact", "type": "bool",
+     "help": "Create a subfolder named after the person you are messaging inside your default audio and video save folders"},
     {"section": "Chats & media", "key": "mute_scrub_audio", "label": "Mute when scrubbing", "type": "bool",
      "help": "Silence audio playback while dragging trim handles on voice and video previews"},
     {"section": "Chats & media", "key": "audio_recordings_dir", "label": "Save audio clips to", "type": "path",

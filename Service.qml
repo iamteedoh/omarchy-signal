@@ -63,6 +63,7 @@ Item {
   property bool telemetry: true          // the readings beside a conversation
   property bool linkPreviews: false      // show link preview cards (setting, off by default)
   property bool saveRecordings: true     // save recorded audio & video clips locally by default
+  property bool recordingsPerContactFolder: true
   property bool muteScrubAudio: false    // silence audio preview while scrubbing trim handles
   property string audioRecordingsDir: "~/Signal Recordings"
   property string videoRecordingsDir: "~/Signal Recordings"
@@ -92,6 +93,11 @@ Item {
   function setSaveRecordings(on) {
     root.saveRecordings = on === true
     root.execArgv([root.cliPath, "settings", "save_recordings", root.saveRecordings ? "true" : "false"])
+  }
+
+  function setRecordingsPerContactFolder(on) {
+    root.recordingsPerContactFolder = on === true
+    root.execArgv([root.cliPath, "settings", "recordings_per_contact_folder", root.recordingsPerContactFolder ? "true" : "false"])
   }
 
   function setMuteScrubAudio(on) {
@@ -421,6 +427,7 @@ Item {
     if ("telemetry" in d) root.telemetry = d.telemetry !== false
     if ("linkPreviews" in d) root.linkPreviews = d.linkPreviews === true
     if ("saveRecordings" in d) root.saveRecordings = d.saveRecordings !== false
+    if ("recordingsPerContactFolder" in d) root.recordingsPerContactFolder = d.recordingsPerContactFolder !== false
     if ("muteScrubAudio" in d) root.muteScrubAudio = d.muteScrubAudio === true
     if (typeof d.audioRecordingsDir === "string" && d.audioRecordingsDir.length > 0) root.audioRecordingsDir = d.audioRecordingsDir
     else if (typeof d.recordingsDir === "string" && d.recordingsDir.length > 0) root.audioRecordingsDir = d.recordingsDir
@@ -768,6 +775,7 @@ Item {
           telemetry: root.telemetry
           linkPreviews: root.linkPreviews
           saveRecordings: root.saveRecordings
+          recordingsPerContactFolder: root.recordingsPerContactFolder
           muteScrubAudio: root.muteScrubAudio
           audioRecordingsDir: root.audioRecordingsDir
           videoRecordingsDir: root.videoRecordingsDir
@@ -786,6 +794,7 @@ Item {
           bridgeVersion: root.bridgeVersion
           onRequestTelemetry: function(on) { root.setTelemetry(on) }
           onRequestSaveRecordings: function(on) { root.setSaveRecordings(on) }
+          onRequestRecordingsPerContactFolder: function(on) { root.setRecordingsPerContactFolder(on) }
           onRequestMuteScrubAudio: function(on) { root.setMuteScrubAudio(on) }
           onRequestAudioRecordingsDir: function(dir) { root.setAudioRecordingsDir(dir) }
           onRequestVideoRecordingsDir: function(dir) { root.setVideoRecordingsDir(dir) }
@@ -859,6 +868,7 @@ Item {
         telemetry: root.telemetry
         linkPreviews: root.linkPreviews
         saveRecordings: root.saveRecordings
+        recordingsPerContactFolder: root.recordingsPerContactFolder
         muteScrubAudio: root.muteScrubAudio
         audioRecordingsDir: root.audioRecordingsDir
         videoRecordingsDir: root.videoRecordingsDir
@@ -876,6 +886,7 @@ Item {
         bridgeVersion: root.bridgeVersion
         onRequestTelemetry: function(on) { root.setTelemetry(on) }
         onRequestSaveRecordings: function(on) { root.setSaveRecordings(on) }
+        onRequestRecordingsPerContactFolder: function(on) { root.setRecordingsPerContactFolder(on) }
         onRequestMuteScrubAudio: function(on) { root.setMuteScrubAudio(on) }
         onRequestAudioRecordingsDir: function(dir) { root.setAudioRecordingsDir(dir) }
         onRequestVideoRecordingsDir: function(dir) { root.setVideoRecordingsDir(dir) }

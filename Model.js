@@ -519,6 +519,55 @@ function openableUrl(href) {
   return u
 }
 
+// Turn a contact or group display name into a clean, space-free file/folder
+// slug using underscores (e.g. "Note to Self" -> "Note_to_Self").
+function contactFileSlug(name) {
+  var s = singleLine(name, 80)
+  if (!s) return ""
+  s = s.replace(/[\\/:*?"<>|]+/g, "_")
+       .replace(/\s+/g, "_")
+       .replace(/_+/g, "_")
+       .replace(/^[_.]+|[_.]+$/g, "")
+  if (s.length > 60) s = s.slice(0, 60).replace(/_+$/, "")
+  return s
+}
+
+// Build a default saved clip stem: "<Contact_Name>_voice-YYYY-MM-DD-HHMMSS" or
+// "<Contact_Name>_video-YYYY-MM-DD-HHMMSS" (falls back without prefix if unnamed).
+function recordingClipName(contactName, kind, now) {
+  var d = now instanceof Date ? now : new Date()
+  var stamp = d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate())
+            + "-" + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds())
+  var tag = kind === "video" ? "video" : "voice"
+  var slug = contactFileSlug(contactName)
+  return (slug ? (slug + "_") : "") + tag + "-" + stamp
+}
+
+// Compute the default save folder for a clip: "<baseDir>/<Contact_Name>" when
+// perContactFolder is enabled (avoiding duplicate nesting), else "<baseDir>".
+function recordingSaveFolder(baseDir, contactName, perContactFolder) {
+  var base = String(baseDir || "~/Signal Recordings").trim().replace(/\/+$/, "") || "~/Signal Recordings"
+  if (!perContactFolder) return base
+  var slug = contactFileSlug(contactName)
+  if (!slug) return base
+  var suffix = "/" + slug
+  if (base.length >= suffix.length && base.slice(base.length - suffix.length) === suffix) return base
+  return base + suffix
+}
+
+// Strip a trailing "/<Contact_Name>" when saving a new base default directory.
+function stripContactFolder(dir, contactName) {
+  var clean = String(dir || "").trim().replace(/\/+$/, "")
+  if (!clean) return clean
+  var slug = contactFileSlug(contactName)
+  if (!slug) return clean
+  var suffix = "/" + slug
+  if (clean.length > suffix.length && clean.slice(clean.length - suffix.length) === suffix) {
+    return clean.slice(0, clean.length - suffix.length) || "~"
+  }
+  return clean
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     cleanText: cleanText,
@@ -556,6 +605,10 @@ if (typeof module !== "undefined") {
     findUrls: findUrls,
     escapeHtml: escapeHtml,
     linkHtml: linkHtml,
-    openableUrl: openableUrl
+    openableUrl: openableUrl,
+    contactFileSlug: contactFileSlug,
+    recordingClipName: recordingClipName,
+    recordingSaveFolder: recordingSaveFolder,
+    stripContactFolder: stripContactFolder
   }
 }

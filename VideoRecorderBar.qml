@@ -40,6 +40,8 @@ Item {
 
   // Clip saving state (wired from ConversationView / Service).
   property bool saveEnabled: true
+  property bool perContactFolder: true
+  property string contactName: ""
   property bool muteScrubAudio: false
   property string defaultSaveFolder: "~/Signal Recordings"
   property string saveFolder: "~/Signal Recordings"
@@ -74,6 +76,7 @@ Item {
   signal requestMicMeter(bool on)
   signal requestFinalizeAndSend(string path, string quality, real trimStartMs, real trimEndMs)
   signal toggleSaveEnabled(bool on)
+  signal togglePerContactFolder(bool on)
   signal toggleMuteScrub(bool muted)
   signal saveFileNameEdited(string name)
   signal saveFolderChosen(string dir, bool setDefault)
@@ -1446,6 +1449,8 @@ Item {
       Layout.fillWidth: true
       kind: "video"
       saveEnabled: bar.saveEnabled
+      perContactFolder: bar.perContactFolder
+      contactName: bar.contactName
       defaultFolder: bar.defaultSaveFolder
       folder: bar.saveFolder
       fileName: bar.saveFileName
@@ -1461,6 +1466,7 @@ Item {
       cliPath: bar.cliPath
       fg: bar.fg
       onToggleSaveEnabled: function(on) { bar.toggleSaveEnabled(on) }
+      onTogglePerContactFolder: function(on) { bar.togglePerContactFolder(on) }
       onFileNameEdited: function(name) { bar.saveFileNameEdited(name) }
       onFolderChosen: function(dir, setDefault) { bar.saveFolderChosen(dir, setDefault) }
       onRequestSave: function(dir, name, setDefault) {

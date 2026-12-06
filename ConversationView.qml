@@ -60,6 +60,7 @@ Item {
   property bool telemetry: true          // the readings beside the thread (setting; the header's switch asks to change it)
   property bool linkPreviews: false      // link preview cards under messages (setting, off by default)
   property bool saveRecordings: true     // save recorded voice/video clips locally (setting, on by default)
+  property bool recordingsPerContactFolder: true
   property bool muteScrubAudio: false    // silence audio preview while scrubbing trim handles
   property string audioRecordingsDir: "~/Signal Recordings"
   property string videoRecordingsDir: "~/Signal Recordings"
@@ -152,6 +153,7 @@ Item {
   signal requestCloseTab(string key)
   signal requestTelemetry(bool on)       // the owner keeps the setting; this view only asks
   signal requestSaveRecordings(bool on)
+  signal requestRecordingsPerContactFolder(bool on)
   signal requestMuteScrubAudio(bool muted)
   signal requestAudioRecordingsDir(string dir)
   signal requestVideoRecordingsDir(string dir)
@@ -289,14 +291,16 @@ Item {
   property var _discardedSources: ({})
 
   function defaultClipName(prefix) {
-    var d = new Date()
-    function pad(n) { return n < 10 ? ("0" + n) : String(n) }
-    return (prefix || "clip") + "-" + d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate())
-         + "-" + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds())
+    return Model.recordingClipName(view.conversationName, prefix === "video" ? "video" : "voice")
+  }
+
+  function defaultSaveFolderFor(kind) {
+    var base = (kind === "video" ? view.videoRecordingsDir : view.audioRecordingsDir) || "~/Signal Recordings"
+    return Model.recordingSaveFolder(base, view.conversationName, view.recordingsPerContactFolder)
   }
 
   function resetVoiceSaveState(initName) {
-    view.voiceSaveFolder = view.audioRecordingsDir || "~/Signal Recordings"
+    view.voiceSaveFolder = view.defaultSaveFolderFor("audio")
     view.voiceSaveBaseName = initName ? view.defaultClipName("voice") : ""
     view.voiceSaveFileName = view.voiceSaveBaseName
     view.voiceSaveNameEdited = false
@@ -310,7 +314,7 @@ Item {
   }
 
   function resetVideoSaveState(initName) {
-    view.videoSaveFolder = view.videoRecordingsDir || "~/Signal Recordings"
+    view.videoSaveFolder = view.defaultSaveFolderFor("video")
     view.videoSaveBaseName = initName ? view.defaultClipName("video") : ""
     view.videoSaveFileName = view.videoSaveBaseName
     view.videoSaveNameEdited = false
@@ -338,8 +342,8 @@ Item {
 
   function enqueueMediaSave(kind, source, dir, name, setDefault, isTrimmed) {
     if (!source || !view.cliPath) return
-    var fallbackDir = (kind === "video" ? view.videoRecordingsDir : view.audioRecordingsDir) || "~/Signal Recordings"
-    var folder = String(dir || fallbackDir).trim() || "~/Signal Recordings"
+    var fallbackDir = view.defaultSaveFolderFor(kind)
+    var folder = String(dir || fallbackDir).trim() || fallbackDir
     var stem = String(name || "").trim() || view.defaultClipName(kind === "audio" ? "voice" : "video")
     view._saveQueue = view._saveQueue.concat([{
       kind: kind,
@@ -875,7 +879,7 @@ Item {
 
   function saveVoiceClip(path, trimStartMs, trimEndMs, isTrimmed, dir, name, setDefault) {
     if (!path) return
-    var targetDir = String(dir || view.voiceSaveFolder || view.audioRecordingsDir || "~/Signal Recordings").trim()
+    var targetDir = String(dir || view.voiceSaveFolder || view.defaultSaveFolderFor("audio")).trim()
     var targetName = String(name || view.voiceSaveFileName || view.defaultClipName("voice")).trim()
     view.voiceSaveFolder = targetDir
     view.voiceSaveFileName = targetName
@@ -991,7 +995,7 @@ Item {
 
   function saveVideoClip(path, quality, trimStartMs, trimEndMs, isTrimmed, dir, name, setDefault) {
     if (!path) return
-    var targetDir = String(dir || view.videoSaveFolder || view.videoRecordingsDir || "~/Signal Recordings").trim()
+    var targetDir = String(dir || view.videoSaveFolder || view.defaultSaveFolderFor("video")).trim()
     var targetName = String(name || view.videoSaveFileName || view.defaultClipName("video")).trim()
     view.videoSaveFolder = targetDir
     view.videoSaveFileName = targetName
@@ -1077,7 +1081,7 @@ Item {
         var wasTrimmed = videoRecorderBar.isTrimmed
             || req.trimStartMs > 0
             || (videoRecorderBar.recordedDurationMs > 0 && req.trimEndMs > 0 && req.trimEndMs < videoRecorderBar.recordedDurationMs - 100)
-        var saveFolder = view.videoSaveFolder || view.videoRecordingsDir || "~/Signal Recordings"
+        var saveFolder = view.videoSaveFolder || view.defaultSaveFolderFor("video")
         if (wasTrimmed && !view.videoTrimmedSaved) {
           var trimName = view.videoSaveFileName || ((view.videoSaveBaseName || view.defaultClipName("video")) + "-trimmed")
           view.enqueueMediaSave("video", finalPath, saveFolder, trimName, false, true)
@@ -1166,7 +1170,7 @@ Item {
         }
         var trimmedPath = String(result.path)
         if (view.saveRecordings && !view.voiceTrimmedSaved) {
-          var saveFolder = view.voiceSaveFolder || view.audioRecordingsDir || "~/Signal Recordings"
+          var saveFolder = view.voiceSaveFolder || view.defaultSaveFolderFor("audio")
           var trimName = view.voiceSaveFileName || ((view.voiceSaveBaseName || view.defaultClipName("voice")) + "-trimmed")
           view.enqueueMediaSave("audio", trimmedPath, saveFolder, trimName, false, true)
         }
@@ -1175,7 +1179,7 @@ Item {
       return
     }
     if (view.saveRecordings && (view.voiceSaveDirty || !view.voiceSavedFilename)) {
-      var folder = view.voiceSaveFolder || view.audioRecordingsDir || "~/Signal Recordings"
+      var folder = view.voiceSaveFolder || view.defaultSaveFolderFor("audio")
       var fname = view.voiceSaveFileName || view.voiceSaveBaseName || view.defaultClipName("voice")
       view.enqueueMediaSave("audio", path, folder, fname, false, false)
     }
@@ -3104,9 +3108,11 @@ Item {
           micPeakLevel: view.videoMicPeakLevel
           presets: view.videoRecordPresets.length > 0 ? view.videoRecordPresets : presets
           saveEnabled: view.saveRecordings
+          perContactFolder: view.recordingsPerContactFolder
+          contactName: view.conversationName
           muteScrubAudio: view.muteScrubAudio
           defaultSaveFolder: view.videoRecordingsDir
-          saveFolder: view.videoSaveFolder || view.videoRecordingsDir
+          saveFolder: view.videoSaveFolder || view.defaultSaveFolderFor("video")
           saveFileName: view.videoSaveFileName
           savingClip: view.videoSaving
           savedFilename: view.videoSavedFilename
@@ -3126,6 +3132,13 @@ Item {
           onRequestMicMeter: function(on) { view.setMicMeter(on) }
           onRequestFinalizeAndSend: function(p, q, s, e) { view.finalizeAndSendVideo(p, q, s, e) }
           onToggleSaveEnabled: function(on) { view.requestSaveRecordings(on) }
+          onTogglePerContactFolder: function(on) {
+            view.requestRecordingsPerContactFolder(on)
+            var base = Model.stripContactFolder(view.videoSaveFolder || view.videoRecordingsDir, view.conversationName)
+            view.videoSaveFolder = Model.recordingSaveFolder(base, view.conversationName, on)
+            view.videoSaveDirty = true
+            view.videoTrimmedSaved = false
+          }
           onToggleMuteScrub: function(muted) { view.requestMuteScrubAudio(muted) }
           onSaveFileNameEdited: function(name) {
             view.videoSaveFileName = name
@@ -3134,10 +3147,15 @@ Item {
             view.videoTrimmedSaved = false
           }
           onSaveFolderChosen: function(dir, setDefault) {
-            view.videoSaveFolder = dir
+            if (setDefault) {
+              var base = Model.stripContactFolder(dir, view.conversationName)
+              view.requestVideoRecordingsDir(base)
+              view.videoSaveFolder = Model.recordingSaveFolder(base, view.conversationName, view.recordingsPerContactFolder)
+            } else {
+              view.videoSaveFolder = dir
+            }
             view.videoSaveDirty = true
             view.videoTrimmedSaved = false
-            if (setDefault) view.requestVideoRecordingsDir(dir)
           }
           onTrimRangeChanged: function(s, e, trimmed) {
             view.videoTrimmedSaved = false
@@ -3179,9 +3197,11 @@ Item {
           previewCurrentLevel: view.draftVoicePath.length > 0 && view.activeAudioKey === ("draft:" + view.draftVoicePath) ? view.audioCurrentLevel : 0
           previewPeakLevel: view.draftVoicePath.length > 0 && view.activeAudioKey === ("draft:" + view.draftVoicePath) ? view.audioPeakLevel : 0
           saveEnabled: view.saveRecordings
+          perContactFolder: view.recordingsPerContactFolder
+          contactName: view.conversationName
           muteScrubAudio: view.muteScrubAudio
           defaultSaveFolder: view.audioRecordingsDir
-          saveFolder: view.voiceSaveFolder || view.audioRecordingsDir
+          saveFolder: view.voiceSaveFolder || view.defaultSaveFolderFor("audio")
           saveFileName: view.voiceSaveFileName
           savingClip: view.voiceSaving
           savedFilename: view.voiceSavedFilename
@@ -3206,6 +3226,13 @@ Item {
           onRetakeDraft: view.retakeVoiceDraft()
           onDiscardDraft: function(delSaved) { view.discardVoiceDraft(delSaved) }
           onToggleSaveEnabled: function(on) { view.requestSaveRecordings(on) }
+          onTogglePerContactFolder: function(on) {
+            view.requestRecordingsPerContactFolder(on)
+            var base = Model.stripContactFolder(view.voiceSaveFolder || view.audioRecordingsDir, view.conversationName)
+            view.voiceSaveFolder = Model.recordingSaveFolder(base, view.conversationName, on)
+            view.voiceSaveDirty = true
+            view.voiceTrimmedSaved = false
+          }
           onToggleMuteScrub: function(muted) { view.requestMuteScrubAudio(muted) }
           onSaveFileNameEdited: function(name) {
             view.voiceSaveFileName = name
@@ -3214,10 +3241,15 @@ Item {
             view.voiceTrimmedSaved = false
           }
           onSaveFolderChosen: function(dir, setDefault) {
-            view.voiceSaveFolder = dir
+            if (setDefault) {
+              var base = Model.stripContactFolder(dir, view.conversationName)
+              view.requestAudioRecordingsDir(base)
+              view.voiceSaveFolder = Model.recordingSaveFolder(base, view.conversationName, view.recordingsPerContactFolder)
+            } else {
+              view.voiceSaveFolder = dir
+            }
             view.voiceSaveDirty = true
             view.voiceTrimmedSaved = false
-            if (setDefault) view.requestAudioRecordingsDir(dir)
           }
           onTrimRangeChanged: function(s, e, trimmed) {
             view.voiceTrimmedSaved = false

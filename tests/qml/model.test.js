@@ -327,3 +327,21 @@ test("threadRows extracts audio and video attachments and sendParams carries voi
   const sp2 = M.sendParams("number:+15550002222", "", ["/p/a.m4a", "/p/b.m4a"], null, true)
   assert.equal(sp2.voiceNote, undefined)
 })
+
+test("contactFileSlug, recordingClipName, and per-contact recording folders", () => {
+  assert.equal(M.contactFileSlug("Note to Self"), "Note_to_Self")
+  assert.equal(M.contactFileSlug("Madeline Villar"), "Madeline_Villar")
+  assert.equal(M.contactFileSlug("  Family / Kids : Home  "), "Family_Kids_Home")
+  assert.equal(M.contactFileSlug("..."), "")
+
+  const fixed = new Date(2026, 11, 6, 16, 18, 9)
+  assert.equal(M.recordingClipName("Madeline Villar", "voice", fixed), "Madeline_Villar_voice-2026-12-06-161809")
+  assert.equal(M.recordingClipName("Note to Self", "video", fixed), "Note_to_Self_video-2026-12-06-161809")
+  assert.equal(M.recordingClipName("", "video", fixed), "video-2026-12-06-161809")
+
+  assert.equal(M.recordingSaveFolder("~/Signal Recordings/Videos", "Madeline Villar", true), "~/Signal Recordings/Videos/Madeline_Villar")
+  assert.equal(M.recordingSaveFolder("~/Signal Recordings/Videos/Madeline_Villar", "Madeline Villar", true), "~/Signal Recordings/Videos/Madeline_Villar")
+  assert.equal(M.recordingSaveFolder("~/Signal Recordings/Videos", "Madeline Villar", false), "~/Signal Recordings/Videos")
+  assert.equal(M.stripContactFolder("~/Signal Recordings/Videos/Madeline_Villar", "Madeline Villar"), "~/Signal Recordings/Videos")
+  assert.equal(M.stripContactFolder("~/Videos", "Madeline Villar"), "~/Videos")
+})

@@ -479,6 +479,7 @@ class Bridge:
             "telemetry": self.cfg.telemetry,
             "linkPreviews": self.cfg.link_previews,
             "saveRecordings": self.cfg.save_recordings,
+            "recordingsPerContactFolder": self.cfg.recordings_per_contact_folder,
             "muteScrubAudio": self.cfg.mute_scrub_audio,
             "recordingsDir": self.cfg.recordings_dir,
             "audioRecordingsDir": self.cfg.audio_recordings_dir,

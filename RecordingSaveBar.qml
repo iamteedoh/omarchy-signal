@@ -16,6 +16,8 @@ ColumnLayout {
 
   property string kind: "audio"            // "audio" | "video"
   property bool saveEnabled: true          // master toggle (defaults ON)
+  property bool perContactFolder: true     // create per-contact subfolder under default folder (defaults ON)
+  property string contactName: ""          // person or group name for per-contact subfolder
   property string defaultFolder: "~/Signal Recordings"
   property string folder: "~/Signal Recordings"
   property string fileName: ""             // editable stem (without extension)
@@ -32,14 +34,16 @@ ColumnLayout {
   property color fg: Commons.Color.popups.text
 
   signal toggleSaveEnabled(bool on)
+  signal togglePerContactFolder(bool on)
   signal fileNameEdited(string name)
   signal folderChosen(string dir, bool setDefault)
   signal requestSave(string dir, string name, bool setDefault)
 
   property bool drawerOpen: false
   readonly property color recRed: "#ef4444"
+  readonly property string contactSlug: Model.contactFileSlug(root.contactName)
   readonly property bool needsTrimSave: root.saveEnabled && root.isTrimmed && !root.trimmedSaved
-  readonly property bool isDefaultFolder: (root.folder || "").trim() === (root.defaultFolder || "").trim()
+  readonly property bool isDefaultFolder: (root.folder || "").trim() === Model.recordingSaveFolder(root.defaultFolder, root.contactName, root.perContactFolder)
   readonly property var quickFolders: root.kind === "video"
       ? [
           { label: "Signal Recordings", path: "~/Signal Recordings" },
@@ -269,6 +273,54 @@ ColumnLayout {
           Layout.fillWidth: true
           elide: Text.ElideMiddle
         }
+        // Per-contact subfolder toggle (ON by default)
+        Item {
+          implicitWidth: subRow.implicitWidth + Style.space(4)
+          implicitHeight: Style.spacing.controlHeight
+          Row {
+            id: subRow
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(6)
+            Rectangle {
+              id: subTrack
+              anchors.verticalCenter: parent.verticalCenter
+              width: Math.max(26, Style.space(28))
+              height: Math.max(14, Style.space(15))
+              radius: height / 2
+              color: root.perContactFolder
+                     ? Util.alpha(Commons.Color.accent, subHover.containsMouse ? 0.42 : 0.30)
+                     : Util.alpha(root.fg, subHover.containsMouse ? 0.16 : 0.10)
+              border.width: 1
+              border.color: root.perContactFolder ? Commons.Color.accent : Util.alpha(root.fg, 0.35)
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(8, subTrack.height - 6)
+                height: width
+                radius: width / 2
+                x: root.perContactFolder ? (subTrack.width - width - 3) : 3
+                color: root.perContactFolder ? Commons.Color.accent : Util.alpha(root.fg, 0.55)
+                Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+              }
+            }
+            Text {
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.contactSlug.length > 0 ? ("Folder per contact (/" + root.contactSlug + ")") : "Folder per contact"
+              textFormat: Text.PlainText
+              color: root.perContactFolder ? root.fg : Util.alpha(root.fg, 0.6)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: root.perContactFolder
+            }
+          }
+          MouseArea {
+            id: subHover
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: !root.busy
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.togglePerContactFolder(!root.perContactFolder)
+          }
+        }
         Button {
           iconText: "󰅖"
           tooltipText: "Close folder picker"
@@ -283,13 +335,14 @@ ColumnLayout {
           model: root.quickFolders
           delegate: Button {
             required property var modelData
+            readonly property string resolvedPath: Model.recordingSaveFolder(modelData.path, root.contactName, root.perContactFolder)
             bordered: true
             text: modelData.label + (modelData.path === root.defaultFolder ? " ★" : "")
-            selected: folderField.text.trim() === modelData.path
-            tooltipText: modelData.path
+            selected: folderField.text.trim() === resolvedPath || folderField.text.trim() === modelData.path
+            tooltipText: resolvedPath
             onClicked: {
-              folderField.text = modelData.path
-              root.folderChosen(modelData.path, false)
+              folderField.text = resolvedPath
+              root.folderChosen(resolvedPath, false)
             }
           }
         }
