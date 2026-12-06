@@ -97,15 +97,22 @@ again by `Model.openableUrl` and opened with `xdg-open` as an argv array.
 With `link_previews` off the bridge makes no web requests at all. With it on, a
 message you send that contains an `https` link makes the bridge fetch that page
 once, the way Signal's own clients do, to build the preview card
-(`linkpreview.py`). The fetch is bounded: `https` on port 443 only, no
-credentials in the URL, every address the host resolves to must be public (no
-loopback, private, link-local, multicast or reserved ranges) and the
+(`linkpreview.py`). The fetch runs in a dedicated child process group bounded
+by one wall-clock deadline (`SIGKILL` to the process group on timeout or
+cancellation, so blocking DNS or socket reads never outlive the budget or leave
+a bridge worker occupied), and is strictly bounded: `https` on port 443 only,
+no credentials in the URL, every address the host resolves to must be public
+(no loopback, private, link-local, multicast or reserved ranges) and the
 connection goes to the address that was checked, at most three redirects
 checked the same way, 4 seconds for the page and 7.5 seconds overall (the
-picture gets whatever the page left), 512 KiB of
-HTML and 2 MiB for a picture whose bytes must be PNG, JPEG, GIF or WebP. Titles
-and descriptions go through `clean_text`. Any failure sends the message
-without a card. Cards other people send are only shown, never fetched.
+picture gets whatever the page left), 512 KiB of HTML read at most and 2 MiB
+for a picture whose bytes must be PNG, JPEG, GIF or WebP. Titles and
+descriptions go through `clean_text`. Any failure sends the message without a
+card. When `history_enabled` is off, the transient upload picture is staged in
+the private runtime directory (`tmpfs`) and removed right after send with no
+copy kept on disk; when history is on, outgoing preview copies are removed when
+their message is deleted, edited, pruned, expired or cleared. Cards other
+people send are only shown, never fetched.
 
 ### Images (remote sender → image decoder)
 
