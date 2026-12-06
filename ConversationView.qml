@@ -2,6 +2,7 @@
 import QtQuick
 import QtQuick.Controls as QQC
 import QtQuick.Layouts
+import QtMultimedia
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -58,6 +59,10 @@ Item {
   property int scrollSpeed: 9            // trackpad/wheel multiplier (setting)
   property bool telemetry: true          // the readings beside the thread (setting; the header's switch asks to change it)
   property bool linkPreviews: false      // link preview cards under messages (setting, off by default)
+  property bool saveRecordings: true     // save recorded voice/video clips locally (setting, on by default)
+  property bool muteScrubAudio: false    // silence audio preview while scrubbing trim handles
+  property string audioRecordingsDir: "~/Signal Recordings"
+  property string videoRecordingsDir: "~/Signal Recordings"
   property bool active: true             // false while the surface this view is in is hidden: nothing ticks then
   property int totalUnread: 0            // unread across every conversation, for the telemetry
   property string bridgeVersion: ""
@@ -146,6 +151,10 @@ Item {
   signal requestRaise(string key)
   signal requestCloseTab(string key)
   signal requestTelemetry(bool on)       // the owner keeps the setting; this view only asks
+  signal requestSaveRecordings(bool on)
+  signal requestMuteScrubAudio(bool muted)
+  signal requestAudioRecordingsDir(string dir)
+  signal requestVideoRecordingsDir(string dir)
 
   // ---- telemetry
   //
@@ -154,10 +163,17 @@ Item {
   // already fetched (Telemetry.js); the link's come from asking the bridge for
   // its status four times a minute, which is also the round trip being timed.
   // With telemetry off, or the view hidden, none of it runs.
-  readonly property bool wide: view.width >= Style.space(700)
+  // Responsive tiers: vertical right-hand rail at full/medium size (narrowing
+  // gently below 860 px and tightening vertically when shorter), compact chip
+  // strip when narrower or shorter, and auto-hidden in a very small window so
+  // the chat pane stays uncluttered.
+  readonly property bool wide: view.width >= Style.space(740) && view.height >= Style.space(440)
+  readonly property bool stripFits: !view.wide && view.width >= Style.space(480) && view.height >= Style.space(350)
   readonly property bool teleOn: view.telemetry && view.conversationKey.length > 0
   readonly property bool railShown: view.teleOn && view.wide
-  readonly property bool stripShown: view.teleOn && !view.wide
+  readonly property bool stripShown: view.teleOn && view.stripFits
+  readonly property bool teleHiddenBySize: view.teleOn && !view.railShown && !view.stripShown
+  readonly property real railWidth: view.width >= Style.space(860) ? Style.space(212) : Style.space(184)
   property var stats: Telemetry.emptyStats()
   property real now: Date.now()
   property real rttMs: -1                // the last round trip to the bridge, -1 = none
@@ -182,6 +198,989 @@ Item {
   property var callDevices: null
   readonly property bool callLive: Calls.isLive(view.activeCall)
   readonly property bool canCall: view.conversationKey.length > 0 && !view.isGroup && !view.noteToSelf
+  onCallLiveChanged: if (view.callLive) { view.stopAllMedia(); if (view.voiceRecording) view.cancelVoiceRecord(); view.voiceRecorderOpen = false; if (view.videoRecorderOpen) videoRecorderBar.cancelAll() }
+  onActiveChanged: if (!view.active) { view.stopAllMedia(); if (view.voiceRecording) view.cancelVoiceRecord(); view.voiceRecorderOpen = false; if (view.videoRecorderOpen) videoRecorderBar.cancelAll() }
+
+  // ---- inline audio & video playback, and voice note recording
+  // One shared MediaPlayer handles every audio message and voice note preview
+  // so two messages can never talk over each other, and one activeVideoKey
+  // limits inline video decoding to a single message at a time.
+  property bool voiceRecordAvailable: true
+  property string voiceRecordReason: ""
+  property string activeAudioKey: ""
+  property string activeAudioPath: ""
+  property var audioWaveCache: ({})        // path -> { levels, frameMs, durationMs }
+  property var audioWaveLoading: ({})      // path -> true
+  property var audioLiveLevels: []
+  property real audioCurrentLevel: 0
+  property real audioPeakLevel: 0
+  property real audioPositionMs: 0
+  readonly property bool audioPlaying: audioPlayer.playbackState === MediaPlayer.PlayingState
+
+  property string activeVideoKey: ""
+  property var videoPosterCache: ({})      // path -> { poster, durationMs, width, height }
+  property var videoPosterRequested: ({})  // path -> true
+
+  property bool voiceRecorderOpen: false
+  property bool voiceRecording: false
+  property bool voiceRecPaused: false
+  property bool voiceBusy: false
+  property string voiceRecId: ""
+  property string voiceRecMic: ""
+  property real voiceRecDurationMs: 0
+  property real voiceRecEstBytes: 0
+  property real voiceRecMaxBytes: 95 * 1024 * 1024
+  property real voiceRecMaxDurationMs: 0
+  property real voiceRecRemainingMs: 0
+  property string voiceRecCodec: "AAC 64K"
+  property bool voiceRecLimitReached: false
+  property var voiceRecLevels: []
+  property real voiceRecCurrentLevel: 0
+  property real voiceRecPeakLevel: 0
+  property string draftVoicePath: ""
+  property real draftVoiceDurationMs: 0
+  property real draftVoiceSizeBytes: 0
+
+  property bool videoRecordAvailable: true
+  property string videoRecordReason: ""
+  property var videoRecordPresets: []
+  property bool videoRecorderOpen: false
+  property bool videoRecorderBusy: false
+  property string videoCapturePath: ""
+  property string videoPreviewPoster: ""
+  property string videoPreviewProxy: ""
+  property var videoPreviewAudioLevels: []
+  property real videoPreviewAudioFrameMs: 50
+  property var videoMicLevels: []
+  property real videoMicCurrentLevel: 0
+  property real videoMicPeakLevel: 0
+  property string videoRecorderStatus: ""
+  property string _posterRetryPath: ""
+  property int _scrubReqSeq: 0
+
+  // Clip saving state for voice & video preview screens.
+  property string voiceSaveFolder: ""
+  property string voiceSaveBaseName: ""
+  property string voiceSaveFileName: ""
+  property bool voiceSaveNameEdited: false
+  property bool voiceSaving: false
+  property string voiceSavedFilename: ""
+  property string voiceSavedDir: ""
+  property var voiceSavedPaths: []
+  property string voiceSaveError: ""
+  property bool voiceSaveDirty: false
+  property bool voiceTrimmedSaved: false
+
+  property string videoSaveFolder: ""
+  property string videoSaveBaseName: ""
+  property string videoSaveFileName: ""
+  property bool videoSaveNameEdited: false
+  property bool videoSaving: false
+  property string videoSavedFilename: ""
+  property string videoSavedDir: ""
+  property var videoSavedPaths: []
+  property string videoSaveError: ""
+  property bool videoSaveDirty: false
+  property bool videoTrimmedSaved: false
+  property string videoAutoSavedPath: ""
+
+  property var _saveQueue: []
+  property var _saveCurrent: null
+  property var _discardedSources: ({})
+
+  function defaultClipName(prefix) {
+    var d = new Date()
+    function pad(n) { return n < 10 ? ("0" + n) : String(n) }
+    return (prefix || "clip") + "-" + d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate())
+         + "-" + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds())
+  }
+
+  function resetVoiceSaveState(initName) {
+    view.voiceSaveFolder = view.audioRecordingsDir || "~/Signal Recordings"
+    view.voiceSaveBaseName = initName ? view.defaultClipName("voice") : ""
+    view.voiceSaveFileName = view.voiceSaveBaseName
+    view.voiceSaveNameEdited = false
+    view.voiceSaving = false
+    view.voiceSavedFilename = ""
+    view.voiceSavedDir = ""
+    view.voiceSavedPaths = []
+    view.voiceSaveError = ""
+    view.voiceSaveDirty = false
+    view.voiceTrimmedSaved = false
+  }
+
+  function resetVideoSaveState(initName) {
+    view.videoSaveFolder = view.videoRecordingsDir || "~/Signal Recordings"
+    view.videoSaveBaseName = initName ? view.defaultClipName("video") : ""
+    view.videoSaveFileName = view.videoSaveBaseName
+    view.videoSaveNameEdited = false
+    view.videoSaving = false
+    view.videoSavedFilename = ""
+    view.videoSavedDir = ""
+    view.videoSavedPaths = []
+    view.videoSaveError = ""
+    view.videoSaveDirty = false
+    view.videoTrimmedSaved = false
+    if (!initName) view.videoAutoSavedPath = ""
+  }
+
+  function _drainSaveQueue() {
+    if (saveMediaProc.busy || view._saveCurrent !== null || view._saveQueue.length === 0) return
+    var next = view._saveQueue[0]
+    view._saveQueue = view._saveQueue.slice(1)
+    view._saveCurrent = next
+    if (next.kind === "audio") { view.voiceSaving = true; view.voiceSaveError = "" }
+    else { view.videoSaving = true; view.videoSaveError = "" }
+    var argv = [view.cliPath, "save-media", "--source", next.source, "--kind", next.kind, "--dir", next.dir, "--name", next.name, "--json"]
+    if (next.setDefault) argv.push("--set-default")
+    saveMediaProc.run(argv)
+  }
+
+  function enqueueMediaSave(kind, source, dir, name, setDefault, isTrimmed) {
+    if (!source || !view.cliPath) return
+    var fallbackDir = (kind === "video" ? view.videoRecordingsDir : view.audioRecordingsDir) || "~/Signal Recordings"
+    var folder = String(dir || fallbackDir).trim() || "~/Signal Recordings"
+    var stem = String(name || "").trim() || view.defaultClipName(kind === "audio" ? "voice" : "video")
+    view._saveQueue = view._saveQueue.concat([{
+      kind: kind,
+      source: String(source),
+      dir: folder,
+      name: stem,
+      setDefault: setDefault === true,
+      isTrimmed: isTrimmed === true
+    }])
+    view._drainSaveQueue()
+  }
+
+  BoundedProcess {
+    id: saveMediaProc
+    maxChars: 16 * 1024
+    timeoutMs: 30000
+    onFinished: function(ok, text) {
+      var job = view._saveCurrent
+      view._saveCurrent = null
+      var res = null
+      try { res = JSON.parse(text) } catch (e) { res = null }
+      var good = ok && res && res.ok === true
+      if (job) {
+        // If the user clicked Retake or "Delete file & discard" while this auto-save
+        // was still in flight, remove the just-written file immediately.
+        if (good && view._discardedSources[job.source] === true) {
+          if (typeof res.path === "string" && res.path.length > 0) view.deleteSavedMediaFiles([res.path])
+          if (job.kind === "audio") view.voiceSaving = false
+          else view.videoSaving = false
+          view._drainSaveQueue()
+          return
+        }
+        if (job.kind === "audio") {
+          view.voiceSaving = false
+          if (good) {
+            view.voiceSavedFilename = String(res.filename || "")
+            view.voiceSavedDir = String(res.dir || job.dir)
+            if (typeof res.path === "string" && res.path.length > 0 && view.voiceSavedPaths.indexOf(res.path) < 0)
+              view.voiceSavedPaths = view.voiceSavedPaths.concat([res.path])
+            view.voiceSaveError = ""
+            view.voiceSaveDirty = false
+            if (job.isTrimmed) view.voiceTrimmedSaved = true
+          } else {
+            view.voiceSaveError = (res && res.error) ? String(res.error) : "could not save audio clip"
+          }
+        } else {
+          view.videoSaving = false
+          if (good) {
+            view.videoSavedFilename = String(res.filename || "")
+            view.videoSavedDir = String(res.dir || job.dir)
+            if (typeof res.path === "string" && res.path.length > 0 && view.videoSavedPaths.indexOf(res.path) < 0)
+              view.videoSavedPaths = view.videoSavedPaths.concat([res.path])
+            view.videoSaveError = ""
+            view.videoSaveDirty = false
+            if (job.isTrimmed) view.videoTrimmedSaved = true
+          } else {
+            view.videoSaveError = (res && res.error) ? String(res.error) : "could not save video clip"
+          }
+        }
+        if (good && res.defaultUpdated && res.dir) {
+          if (job.kind === "video") view.requestVideoRecordingsDir(String(res.dir))
+          else view.requestAudioRecordingsDir(String(res.dir))
+        }
+      }
+      view._drainSaveQueue()
+    }
+  }
+
+  function deleteSavedMediaFiles(paths) {
+    if (!Array.isArray(paths) || paths.length === 0 || !view.cliPath) return
+    var argv = [view.cliPath, "save-media"]
+    for (var i = 0; i < paths.length; i++) {
+      var p = String(paths[i] || "")
+      if (p.length > 0) { argv.push("--delete"); argv.push(p) }
+    }
+    if (argv.length <= 2) return
+    argv.push("--json")
+    deleteMediaProc.run(argv)
+  }
+
+  BoundedProcess {
+    id: deleteMediaProc
+    maxChars: 8 * 1024
+    timeoutMs: 15000
+    onFinished: function(ok, text) {
+      var res = null
+      try { res = JSON.parse(text) } catch (e) { res = null }
+      if (ok && res && res.ok === true) {
+        var n = Array.isArray(res.deleted) ? res.deleted.length : 0
+        if (n > 0) {
+          view.notice = n === 1 ? "deleted saved clip from folder" : ("deleted " + n + " saved clips from folder")
+          noticeTimer.restart()
+        }
+      } else if (res && res.error) {
+        view.error = Model.singleLine(String(res.error), 160)
+      }
+    }
+  }
+
+  property real _lastVoiceScrubAt: 0
+  property real _lastVoiceScrubMs: -1000
+
+  Timer {
+    id: audioScrubStop
+    interval: 120
+    repeat: false
+    onTriggered: {
+      if (view.draftVoicePath.length > 0 && view.activeAudioKey === ("draft:" + view.draftVoicePath)
+          && audioPlayer.playbackState === MediaPlayer.PlayingState) {
+        audioPlayer.pause()
+      }
+    }
+  }
+
+  Timer {
+    id: posterRetryTimer
+    interval: 400
+    repeat: false
+    onTriggered: if (view.videoRecorderOpen && view._posterRetryPath.length > 0) view.fetchVideoPreviewAssets(view._posterRetryPath, false)
+  }
+
+  MediaPlayer {
+    id: audioPlayer
+    audioOutput: AudioOutput {}
+    onPositionChanged: {
+      if (playbackState === MediaPlayer.PlayingState && view.draftVoicePath.length > 0
+          && view.activeAudioKey === ("draft:" + view.draftVoicePath)
+          && voiceRecorderBar.effectiveTrimEndMs > 0
+          && position >= voiceRecorderBar.effectiveTrimEndMs) {
+        pause()
+        position = voiceRecorderBar.trimStartMs
+        view.audioPositionMs = voiceRecorderBar.trimStartMs
+      }
+    }
+    onPlaybackStateChanged: {
+      if (playbackState === MediaPlayer.PlayingState) {
+        view.updateAudioWave()
+      } else if (playbackState === MediaPlayer.StoppedState) {
+        view.audioLiveLevels = []
+        view.audioPositionMs = 0
+        view.audioCurrentLevel = 0
+        view.audioPeakLevel = 0
+      } else {
+        view.audioLiveLevels = []
+      }
+    }
+    onErrorOccurred: function(err, errStr) {
+      view.error = Model.singleLine(errStr || "could not play audio", 160)
+      view.stopAudio()
+    }
+  }
+
+  Timer {
+    id: audioWaveTick
+    interval: 50
+    repeat: true
+    running: view.audioPlaying
+    onTriggered: view.updateAudioWave()
+  }
+
+  function audioDurationFor(path, key) {
+    if (view.activeAudioKey === key && audioPlayer.duration > 0) return audioPlayer.duration
+    var c = view.audioWaveCache[path]
+    return (c && typeof c.durationMs === "number") ? c.durationMs : 0
+  }
+
+  function updateAudioWave() {
+    var pos = Number(audioPlayer.position) || 0
+    view.audioPositionMs = pos
+    var cached = view.audioWaveCache[view.activeAudioPath]
+    if (!cached || !Array.isArray(cached.levels) || cached.levels.length === 0) {
+      view.audioLiveLevels = []
+      view.audioCurrentLevel = 0
+      return
+    }
+    var win = Calls.levelsAt(cached.levels, cached.frameMs || 50, pos)
+    view.audioLiveLevels = win
+    var cur = win.length > 0 ? (Number(win[win.length - 1]) || 0) : 0
+    view.audioCurrentLevel = cur
+    if (cur > view.audioPeakLevel) view.audioPeakLevel = cur
+  }
+
+  function fetchAudioLevels(path) {
+    if (!path || !view.bridge || view.audioWaveCache[path] || view.audioWaveLoading[path]) return
+    var loading = Object.assign({}, view.audioWaveLoading)
+    loading[path] = true
+    view.audioWaveLoading = loading
+    view.bridge.request("audioLevels", { path: path }, function(ok, result) {
+      var l2 = Object.assign({}, view.audioWaveLoading)
+      delete l2[path]
+      view.audioWaveLoading = l2
+      if (!ok || !result || !Array.isArray(result.levels)) return
+      var cache = Object.assign({}, view.audioWaveCache)
+      cache[path] = {
+        levels: result.levels,
+        frameMs: Number(result.frameMs) || 50,
+        durationMs: Number(result.durationMs) || 0
+      }
+      view.audioWaveCache = cache
+      if (view.activeAudioPath === path && view.audioPlaying) view.updateAudioWave()
+    }, 65000)
+  }
+
+  function toggleAudio(key, path) {
+    if (!key || !path) return
+    audioScrubStop.stop()
+    if (view.activeVideoKey.length > 0) view.activeVideoKey = ""
+    if (view.activeAudioKey === key) {
+      if (audioPlayer.playbackState === MediaPlayer.PlayingState) {
+        audioPlayer.pause()
+      } else {
+        if (key === ("draft:" + view.draftVoicePath) && view.draftVoicePath.length > 0) {
+          var s = voiceRecorderBar.trimStartMs
+          var e = voiceRecorderBar.effectiveTrimEndMs
+          var cur = Number(view.audioPositionMs) || 0
+          if (cur < s || (e > 0 && cur >= e - 80)) {
+            audioPlayer.position = s
+            view.audioPositionMs = s
+          } else {
+            audioPlayer.position = cur
+          }
+        } else if (audioPlayer.playbackState === MediaPlayer.StoppedState) {
+          audioPlayer.position = 0
+          view.audioPeakLevel = 0
+        }
+        audioPlayer.play()
+        view.fetchAudioLevels(path)
+      }
+      return
+    }
+    audioPlayer.stop()
+    view.activeAudioKey = key
+    view.activeAudioPath = path
+    var initPos = (key === ("draft:" + view.draftVoicePath) && view.draftVoicePath.length > 0) ? voiceRecorderBar.trimStartMs : 0
+    view.audioPositionMs = initPos
+    view.audioLiveLevels = []
+    view.audioCurrentLevel = 0
+    view.audioPeakLevel = 0
+    audioPlayer.source = "file://" + path
+    if (initPos > 0) audioPlayer.position = initPos
+    audioPlayer.play()
+    view.fetchAudioLevels(path)
+  }
+
+  function seekAudio(key, ratio) {
+    if (view.activeAudioKey !== key) {
+      if (view.draftVoicePath.length > 0 && key === ("draft:" + view.draftVoicePath)) {
+        audioPlayer.stop()
+        view.activeAudioKey = key
+        view.activeAudioPath = view.draftVoicePath
+        audioPlayer.source = "file://" + view.draftVoicePath
+      } else {
+        return
+      }
+    }
+    var dur = view.audioDurationFor(view.activeAudioPath, key)
+    if (dur <= 0 && key === ("draft:" + view.draftVoicePath)) dur = view.draftVoiceDurationMs
+    if (dur <= 0) return
+    var target = Math.round(Math.max(0, Math.min(1, ratio)) * dur)
+    audioPlayer.position = target
+    view.audioPositionMs = target
+    if (view.audioPlaying) view.updateAudioWave()
+  }
+
+  function scrubVoiceDraft(ratio, active) {
+    if (!view.draftVoicePath) return
+    var key = "draft:" + view.draftVoicePath
+    if (view.activeAudioKey !== key) {
+      audioPlayer.stop()
+      view.activeAudioKey = key
+      view.activeAudioPath = view.draftVoicePath
+      audioPlayer.source = "file://" + view.draftVoicePath
+      view.fetchAudioLevels(view.draftVoicePath)
+    }
+    var dur = view.audioDurationFor(view.draftVoicePath, key)
+    if (dur <= 0) dur = view.draftVoiceDurationMs
+    if (dur <= 0) return
+    var clampedRatio = Math.max(0, Math.min(1, Number(ratio) || 0))
+    var target = Math.round(clampedRatio * dur)
+    if (!active) {
+      audioScrubStop.stop()
+      if (audioPlayer.playbackState === MediaPlayer.PlayingState) audioPlayer.pause()
+      audioPlayer.position = target
+      view.audioPositionMs = target
+      return
+    }
+    view.audioPositionMs = target
+    if (view.muteScrubAudio) {
+      audioScrubStop.stop()
+      if (audioPlayer.playbackState === MediaPlayer.PlayingState) audioPlayer.pause()
+      audioPlayer.position = target
+      return
+    }
+    var now = Date.now()
+    if (now - view._lastVoiceScrubAt >= 95 && Math.abs(target - view._lastVoiceScrubMs) >= 45) {
+      view._lastVoiceScrubAt = now
+      view._lastVoiceScrubMs = target
+      audioPlayer.position = target
+      if (audioPlayer.playbackState !== MediaPlayer.PlayingState) audioPlayer.play()
+      audioScrubStop.restart()
+    }
+  }
+
+  function stopAudio() {
+    audioScrubStop.stop()
+    if (audioPlayer.playbackState !== MediaPlayer.StoppedState) audioPlayer.stop()
+    view.activeAudioKey = ""
+    view.activeAudioPath = ""
+    view.audioLiveLevels = []
+    view.audioPositionMs = 0
+    view.audioCurrentLevel = 0
+    view.audioPeakLevel = 0
+  }
+
+  function stopAllMedia() {
+    view.stopAudio()
+    view.activeVideoKey = ""
+  }
+
+  function ensureVideoPoster(path) {
+    if (!path || !view.bridge || view.videoPosterCache[path] || view.videoPosterRequested[path]) return
+    var req = Object.assign({}, view.videoPosterRequested)
+    req[path] = true
+    view.videoPosterRequested = req
+    view.bridge.request("videoPoster", { path: path }, function(ok, result) {
+      if (!ok || !result) return
+      var cache = Object.assign({}, view.videoPosterCache)
+      cache[path] = {
+        poster: typeof result.poster === "string" ? result.poster : "",
+        durationMs: Number(result.durationMs) || 0,
+        width: Number(result.width) || 0,
+        height: Number(result.height) || 0
+      }
+      view.videoPosterCache = cache
+    }, 15000)
+  }
+
+  function activateVideo(key, path) {
+    view.stopAudio()
+    view.activeVideoKey = key
+    if (path) view.fetchAudioLevels(path)
+  }
+
+  function applyVoiceTelemetry(d) {
+    if (!d) return
+    if (typeof d.durationMs === "number") view.voiceRecDurationMs = d.durationMs
+    if (typeof d.estimatedBytes === "number") view.voiceRecEstBytes = d.estimatedBytes
+    if (typeof d.maxBytes === "number" && d.maxBytes > 0) view.voiceRecMaxBytes = d.maxBytes
+    if (typeof d.maxDurationMs === "number") view.voiceRecMaxDurationMs = d.maxDurationMs
+    if (typeof d.remainingMs === "number") view.voiceRecRemainingMs = d.remainingMs
+    if (typeof d.codec === "string" && d.codec.length > 0) view.voiceRecCodec = d.codec
+    if ("limitReached" in d) view.voiceRecLimitReached = d.limitReached === true
+    if ("paused" in d) view.voiceRecPaused = d.paused === true
+  }
+
+  function openVoiceRecorder() {
+    if (!view.linked || !view.bridge || view.voiceBusy) return
+    if (view.callLive) { view.error = "Cannot record a voice message during a call"; return }
+    if (!view.voiceRecordAvailable) { view.error = Model.singleLine(view.voiceRecordReason || "Voice recording is unavailable", 160); return }
+    if (view.voiceRecording) { view.stopVoiceRecord(false); return }
+    if (view.voiceRecorderOpen) {
+      if (view.draftVoicePath.length > 0) view.discardVoiceDraft()
+      else view.voiceRecorderOpen = false
+      return
+    }
+    if (view.videoRecorderOpen) videoRecorderBar.cancelAll()
+    view.stopAllMedia()
+    if (view.draftVoicePath.length > 0) view.discardVoiceDraft()
+    view.error = ""
+    view.voiceRecorderOpen = true
+    if (view.voiceRecMaxDurationMs <= 0) {
+      view.bridge.request("status", {}, function(ok, st) {
+        if (ok && st && st.voiceRecord) view.applyVoiceTelemetry(st.voiceRecord)
+      }, 5000)
+    }
+  }
+
+  function closeVoiceRecorder() {
+    if (view.voiceRecording) { view.cancelVoiceRecord(); return }
+    if (view.draftVoicePath.length > 0) { view.discardVoiceDraft(); return }
+    view.voiceRecorderOpen = false
+  }
+
+  function startVoiceRecord() {
+    if (!view.linked || !view.bridge || view.voiceBusy || view.voiceRecording) return
+    if (view.callLive) { view.error = "Cannot record a voice message during a call"; return }
+    if (!view.voiceRecordAvailable) { view.error = Model.singleLine(view.voiceRecordReason || "Voice recording is unavailable", 160); return }
+    if (view.videoRecorderOpen) videoRecorderBar.cancelAll()
+    view.stopAllMedia()
+    if (view.draftVoicePath.length > 0) view.discardVoiceDraft()
+    view.error = ""
+    view.voiceRecorderOpen = true
+    view.voiceBusy = true
+    view.voiceRecPaused = false
+    view.voiceRecLimitReached = false
+    view.voiceRecLevels = []
+    view.voiceRecDurationMs = 0
+    view.voiceRecEstBytes = 0
+    view.voiceRecCurrentLevel = 0
+    view.voiceRecPeakLevel = 0
+    view.bridge.request("voiceRecordStart", { conversation: view.conversationKey }, function(ok, result, err) {
+      view.voiceBusy = false
+      if (!ok || !result) {
+        view.error = Model.singleLine(err || "could not start recording", 160)
+        return
+      }
+      view.voiceRecording = true
+      view.voiceRecId = String(result.id || "")
+      view.voiceRecMic = String(result.mic || "")
+      view.applyVoiceTelemetry(result)
+    }, 10000)
+  }
+
+  function pauseVoiceRecord() {
+    if (!view.voiceRecording || view.voiceRecPaused || view.voiceBusy || !view.bridge) return
+    view.voiceBusy = true
+    view.bridge.request("voiceRecordPause", {}, function(ok, result, err) {
+      view.voiceBusy = false
+      if (!ok) { view.error = Model.singleLine(err || "could not pause recording", 160); return }
+      view.voiceRecPaused = true
+      view.voiceRecLevels = []
+      view.applyVoiceTelemetry(result)
+    }, 10000)
+  }
+
+  function resumeVoiceRecord() {
+    if (!view.voiceRecording || !view.voiceRecPaused || view.voiceBusy || !view.bridge) return
+    view.error = ""
+    view.voiceBusy = true
+    view.bridge.request("voiceRecordResume", {}, function(ok, result, err) {
+      view.voiceBusy = false
+      if (!ok) { view.error = Model.singleLine(err || "could not resume recording", 160); return }
+      view.voiceRecPaused = false
+      view.applyVoiceTelemetry(result)
+    }, 10000)
+  }
+
+  function stopVoiceRecord(sendImmediately) {
+    if (!view.voiceRecording || view.voiceBusy || !view.bridge) return
+    view.voiceBusy = true
+    view.bridge.request("voiceRecordStop", {}, function(ok, result, err) {
+      view.voiceBusy = false
+      view.voiceRecording = false
+      view.voiceRecPaused = false
+      view.voiceRecLimitReached = false
+      view.voiceRecId = ""
+      view.voiceRecLevels = []
+      if (!ok || !result || !result.path) {
+        view.error = Model.singleLine(err || "could not finish recording", 160)
+        return
+      }
+      var path = String(result.path)
+      var dur = Number(result.durationMs) || 0
+      if (Array.isArray(result.levels)) {
+        var cache = Object.assign({}, view.audioWaveCache)
+        cache[path] = { levels: result.levels, frameMs: Number(result.frameMs) || 50, durationMs: dur }
+        view.audioWaveCache = cache
+      }
+      view.draftVoicePath = path
+      view.draftVoiceDurationMs = dur
+      view.draftVoiceSizeBytes = Number(result.size) || 0
+      view.resetVoiceSaveState(true)
+      if (view.saveRecordings) {
+        view.enqueueMediaSave("audio", path, view.voiceSaveFolder, view.voiceSaveFileName, false, false)
+      }
+      if (sendImmediately === true) view.sendVoiceDraft(0, dur, false)
+    }, 65000)
+  }
+
+  function cancelVoiceRecord() {
+    if (!view.bridge) { view.voiceRecorderOpen = false; view.voiceRecording = false; view.voiceRecPaused = false; view.voiceRecLevels = []; return }
+    view.voiceBusy = true
+    view.bridge.request("voiceRecordCancel", {}, function() {
+      view.voiceBusy = false
+      view.voiceRecorderOpen = false
+      view.voiceRecording = false
+      view.voiceRecPaused = false
+      view.voiceRecLimitReached = false
+      view.voiceRecId = ""
+      view.voiceRecLevels = []
+      view.voiceRecDurationMs = 0
+      view.voiceRecEstBytes = 0
+      view.voiceRecCurrentLevel = 0
+      view.voiceRecPeakLevel = 0
+    }, 10000)
+  }
+
+  function markSourceDiscarded(srcPath) {
+    if (!srcPath) return
+    var d = Object.assign({}, view._discardedSources)
+    d[srcPath] = true
+    view._discardedSources = d
+    // Drop any queued (not yet started) save jobs for this discarded source.
+    if (view._saveQueue.length > 0) {
+      view._saveQueue = view._saveQueue.filter(function(j) { return j && j.source !== srcPath })
+    }
+  }
+
+  function discardVoiceDraft(deleteSavedFiles) {
+    var path = view.draftVoicePath
+    var saved = view.voiceSavedPaths.slice()
+    view.voiceRecorderOpen = false
+    audioScrubStop.stop()
+    if (deleteSavedFiles === true) {
+      if (path) view.markSourceDiscarded(path)
+      if (saved.length > 0) view.deleteSavedMediaFiles(saved)
+    }
+    if (!path) { view.resetVoiceSaveState(false); return }
+    if (view.activeAudioKey === "draft:" + path) view.stopAudio()
+    view.draftVoicePath = ""
+    view.draftVoiceDurationMs = 0
+    view.draftVoiceSizeBytes = 0
+    view.resetVoiceSaveState(false)
+    if (view.bridge) view.bridge.request("voiceRecordCancel", { path: path }, null)
+  }
+
+  function retakeVoiceDraft() {
+    var path = view.draftVoicePath
+    var saved = view.voiceSavedPaths.slice()
+    audioScrubStop.stop()
+    if (path) view.markSourceDiscarded(path)
+    if (saved.length > 0) view.deleteSavedMediaFiles(saved)
+    if (path) {
+      if (view.activeAudioKey === "draft:" + path) view.stopAudio()
+      view.draftVoicePath = ""
+      view.draftVoiceDurationMs = 0
+      view.draftVoiceSizeBytes = 0
+      view.resetVoiceSaveState(false)
+      if (view.bridge) view.bridge.request("voiceRecordCancel", { path: path }, null)
+    }
+    view.voiceRecorderOpen = true
+  }
+
+  function saveVoiceClip(path, trimStartMs, trimEndMs, isTrimmed, dir, name, setDefault) {
+    if (!path) return
+    var targetDir = String(dir || view.voiceSaveFolder || view.audioRecordingsDir || "~/Signal Recordings").trim()
+    var targetName = String(name || view.voiceSaveFileName || view.defaultClipName("voice")).trim()
+    view.voiceSaveFolder = targetDir
+    view.voiceSaveFileName = targetName
+    if (isTrimmed && view.bridge) {
+      view.voiceSaving = true
+      view.voiceSaveError = ""
+      view.bridge.request("audioTrim", {
+        path: path,
+        trimStartMs: Math.max(0, Math.round(Number(trimStartMs) || 0)),
+        trimEndMs: Math.max(0, Math.round(Number(trimEndMs) || 0))
+      }, function(ok, result, err) {
+        if (!ok || !result || !result.path) {
+          view.voiceSaving = false
+          view.voiceSaveError = Model.singleLine(err || "could not trim audio", 160)
+          return
+        }
+        view.enqueueMediaSave("audio", String(result.path), targetDir, targetName, setDefault, true)
+      }, 65000)
+      return
+    }
+    view.enqueueMediaSave("audio", path, targetDir, targetName, setDefault, false)
+  }
+
+  function openVideoRecorder() {
+    if (!view.linked || !view.bridge || view.videoRecorderBusy) return
+    if (view.callLive) { view.error = "Cannot record a video message during a call"; return }
+    if (!view.videoRecordAvailable) { view.error = Model.singleLine(view.videoRecordReason || "Video recording is unavailable", 160); return }
+    if (view.videoRecorderOpen) { videoRecorderBar.cancelAll(); return }
+    view.stopAllMedia()
+    if (view.voiceRecording) view.cancelVoiceRecord()
+    if (view.draftVoicePath.length > 0) view.discardVoiceDraft()
+    view.voiceRecorderOpen = false
+    view.error = ""
+    view.videoRecorderStatus = ""
+    view.videoCapturePath = ""
+    view.videoPreviewPoster = ""
+    view.videoPreviewProxy = ""
+    view.videoPreviewAudioLevels = []
+    view.videoMicLevels = []
+    view.videoMicCurrentLevel = 0
+    view.videoMicPeakLevel = 0
+    view.resetVideoSaveState(false)
+    view.videoRecorderOpen = true
+    view.prepareVideoCapture()
+  }
+
+  function setMicMeter(on) {
+    if (!view.bridge) return
+    if (on) {
+      view.videoMicLevels = []
+      view.videoMicCurrentLevel = 0
+      view.videoMicPeakLevel = 0
+      view.bridge.request("micMeterStart", {}, null, 5000)
+    } else {
+      view.videoMicLevels = []
+      view.videoMicCurrentLevel = 0
+      view.bridge.request("micMeterStop", {}, null, 5000)
+    }
+  }
+
+  function fetchVideoPreviewAssets(path, allowRetry) {
+    if (allowRetry !== false) {
+      view.videoPreviewPoster = ""
+      view.videoPreviewProxy = ""
+      view.videoPreviewAudioLevels = []
+      view._posterRetryPath = ""
+      view._scrubReqSeq += 1
+      view.resetVideoSaveState(true)
+      if (view.saveRecordings && path && view.videoAutoSavedPath !== path) {
+        view.videoAutoSavedPath = path
+        view.enqueueMediaSave("video", path, view.videoSaveFolder, view.videoSaveFileName, false, false)
+      }
+    }
+    if (!path || !view.bridge) return
+    var seq = view._scrubReqSeq
+    view.bridge.request("videoPoster", { path: path }, function(ok, result) {
+      if (seq !== view._scrubReqSeq) return
+      if (ok && result && typeof result.poster === "string" && result.poster.length > 0 && view.videoRecorderOpen) {
+        view.videoPreviewPoster = result.poster
+        view._posterRetryPath = ""
+      } else if (allowRetry !== false && view.videoRecorderOpen) {
+        view._posterRetryPath = path
+        posterRetryTimer.restart()
+      }
+    }, 15000)
+    if (allowRetry !== false) {
+      view.bridge.request("videoScrubProxy", { path: path }, function(ok, result) {
+        if (ok && result && typeof result.proxy === "string" && result.proxy.length > 0 && view.videoRecorderOpen) {
+          view.videoPreviewProxy = result.proxy
+        }
+      }, 60000)
+    }
+    view.bridge.request("audioLevels", { path: path }, function(ok, result) {
+      if (ok && result && Array.isArray(result.levels) && view.videoRecorderOpen) {
+        view.videoPreviewAudioLevels = result.levels
+        view.videoPreviewAudioFrameMs = Number(result.frameMs) || 50
+      }
+    }, 65000)
+  }
+
+  function fetchVideoFrameAt(path, atMs) {
+    if (!path || !view.bridge || !view.videoRecorderOpen) return
+    view._scrubReqSeq += 1
+    var seq = view._scrubReqSeq
+    var ms = Math.max(0, Math.round(Number(atMs) || 0))
+    view.bridge.request("videoPoster", { path: path, atMs: ms }, function(ok, result) {
+      if (seq !== view._scrubReqSeq || !view.videoRecorderOpen) return
+      if (ok && result && typeof result.poster === "string" && result.poster.length > 0) {
+        view.videoPreviewPoster = result.poster
+      }
+    }, 12000)
+  }
+
+  function saveVideoClip(path, quality, trimStartMs, trimEndMs, isTrimmed, dir, name, setDefault) {
+    if (!path) return
+    var targetDir = String(dir || view.videoSaveFolder || view.videoRecordingsDir || "~/Signal Recordings").trim()
+    var targetName = String(name || view.videoSaveFileName || view.defaultClipName("video")).trim()
+    view.videoSaveFolder = targetDir
+    view.videoSaveFileName = targetName
+    if (isTrimmed && view.bridge) {
+      view.videoSaving = true
+      view.videoSaveError = ""
+      view.videoRecorderStatus = "Trimming…"
+      view.bridge.request("videoRecordFinalize", {
+        path: path,
+        quality: quality || "best",
+        trimStartMs: Math.max(0, Math.round(Number(trimStartMs) || 0)),
+        trimEndMs: Math.max(0, Math.round(Number(trimEndMs) || 0))
+      }, function(ok, result, err) {
+        view.videoRecorderStatus = ""
+        if (!ok || !result || !result.path) {
+          view.videoSaving = false
+          view.videoSaveError = Model.singleLine(err || "could not trim video", 160)
+          return
+        }
+        view.enqueueMediaSave("video", String(result.path), targetDir, targetName, setDefault, true)
+      }, 185000)
+      return
+    }
+    view.enqueueMediaSave("video", path, targetDir, targetName, setDefault, false)
+  }
+
+  function prepareVideoCapture() {
+    if (!view.bridge) return
+    view.videoRecorderBusy = true
+    view.bridge.request("videoRecordPrepare", {}, function(ok, result, err) {
+      view.videoRecorderBusy = false
+      if (!ok || !result || !result.path) {
+        view.error = Model.singleLine(err || "could not prepare video recording", 160)
+        view.videoRecorderOpen = false
+        return
+      }
+      view.videoCapturePath = String(result.path)
+      if (Array.isArray(result.presets) && result.presets.length > 0)
+        view.videoRecordPresets = result.presets
+    }, 10000)
+  }
+
+  function discardVideoCapture(path, deleteSavedFiles) {
+    var saved = view.videoSavedPaths.slice()
+    if (deleteSavedFiles === true) {
+      if (path) view.markSourceDiscarded(path)
+      if (saved.length > 0) view.deleteSavedMediaFiles(saved)
+    }
+    if (!path || !view.bridge) return
+    view.bridge.request("videoRecordDiscard", { path: path }, null)
+  }
+
+  function finalizeAndSendVideo(path, quality, trimStartMs, trimEndMs) {
+    if (!path || !view.bridge || view.videoRecorderBusy || view.sending) return
+    view.error = ""
+    view.videoRecorderBusy = true
+    view.videoRecorderStatus = "Compressing…"
+    var req = {
+      path: path,
+      quality: quality || "best",
+      trimStartMs: Math.max(0, Math.round(Number(trimStartMs) || 0)),
+      trimEndMs: Math.max(0, Math.round(Number(trimEndMs) || 0))
+    }
+    view.bridge.request("videoRecordFinalize", req, function(ok, result, err) {
+      if (!ok || !result || !result.path) {
+        view.videoRecorderBusy = false
+        view.videoRecorderStatus = ""
+        view.error = Model.singleLine(err || "could not compress video message", 200)
+        return
+      }
+      var finalPath = String(result.path)
+      if (result.poster) {
+        var pc = Object.assign({}, view.videoPosterCache)
+        pc[finalPath] = {
+          poster: String(result.poster),
+          durationMs: Number(result.durationMs) || 0,
+          width: Number(result.width) || 0,
+          height: Number(result.height) || 0
+        }
+        view.videoPosterCache = pc
+      }
+      if (view.saveRecordings) {
+        var wasTrimmed = videoRecorderBar.isTrimmed
+            || req.trimStartMs > 0
+            || (videoRecorderBar.recordedDurationMs > 0 && req.trimEndMs > 0 && req.trimEndMs < videoRecorderBar.recordedDurationMs - 100)
+        var saveFolder = view.videoSaveFolder || view.videoRecordingsDir || "~/Signal Recordings"
+        if (wasTrimmed && !view.videoTrimmedSaved) {
+          var trimName = view.videoSaveFileName || ((view.videoSaveBaseName || view.defaultClipName("video")) + "-trimmed")
+          view.enqueueMediaSave("video", finalPath, saveFolder, trimName, false, true)
+        } else if (view.videoAutoSavedPath !== path || view.videoSaveDirty || !view.videoSavedFilename) {
+          view.videoAutoSavedPath = path
+          var fullName = view.videoSaveFileName || view.videoSaveBaseName || view.defaultClipName("video")
+          view.enqueueMediaSave("video", finalPath, saveFolder, fullName, false, false)
+        }
+      }
+      view.videoRecorderStatus = "Sending…"
+      var params = Model.sendParams(view.conversationKey, composer.text, [finalPath], view.quote)
+      if (!params) {
+        view.videoRecorderBusy = false
+        view.videoRecorderStatus = ""
+        return
+      }
+      view.sending = view.bridge.request("send", params, function(ok2, res2, err2) {
+        view.sending = false
+        view.videoRecorderBusy = false
+        view.videoRecorderStatus = ""
+        if (ok2 && res2 && res2.status !== "failed") {
+          composer.text = ""
+          delete view.drafts[view.conversationKey]
+          view.quote = null
+          view.videoRecorderOpen = false
+          view.videoCapturePath = ""
+          view.stickToBottom = true
+          view.markRead(true)
+          view.reload()
+        } else {
+          view.error = ok2 ? "Signal could not deliver that video message" : Model.singleLine(err2 || "send failed", 160)
+          view.reload()
+        }
+      }, 120000)
+      if (!view.sending) {
+        view.videoRecorderBusy = false
+        view.videoRecorderStatus = ""
+        view.error = "the Signal bridge is offline"
+      }
+    }, 185000)
+  }
+
+  function _deliverVoicePath(sendPath) {
+    var params = Model.sendParams(view.conversationKey, composer.text, [sendPath], view.quote, true)
+    if (!params) return
+    view.error = ""
+    view.sending = view.bridge.request("send", params, function(ok, result, err) {
+      view.sending = false
+      if (ok && result && result.status !== "failed") {
+        composer.text = ""
+        delete view.drafts[view.conversationKey]
+        view.quote = null
+        view.voiceRecorderOpen = false
+        view.draftVoicePath = ""
+        view.draftVoiceDurationMs = 0
+        view.draftVoiceSizeBytes = 0
+        view.resetVoiceSaveState(false)
+        view.stickToBottom = true
+        view.markRead(true)
+        view.reload()
+      } else {
+        view.error = ok ? "Signal could not deliver that voice message" : Model.singleLine(err || "send failed", 160)
+        view.reload()
+      }
+    }, 120000)
+    if (!view.sending) view.error = "the Signal bridge is offline"
+  }
+
+  function sendVoiceDraft(trimStartMs, trimEndMs, isTrimmed) {
+    if (!view.draftVoicePath || view.sending || view.voiceBusy || !view.bridge) return
+    var path = view.draftVoicePath
+    if (view.activeAudioKey === "draft:" + path) view.stopAudio()
+    var trimmed = isTrimmed === true
+    if (trimmed) {
+      view.error = ""
+      view.voiceBusy = true
+      view.bridge.request("audioTrim", {
+        path: path,
+        trimStartMs: Math.max(0, Math.round(Number(trimStartMs) || 0)),
+        trimEndMs: Math.max(0, Math.round(Number(trimEndMs) || 0))
+      }, function(ok, result, err) {
+        view.voiceBusy = false
+        if (!ok || !result || !result.path) {
+          view.error = Model.singleLine(err || "could not trim voice message", 160)
+          return
+        }
+        var trimmedPath = String(result.path)
+        if (view.saveRecordings && !view.voiceTrimmedSaved) {
+          var saveFolder = view.voiceSaveFolder || view.audioRecordingsDir || "~/Signal Recordings"
+          var trimName = view.voiceSaveFileName || ((view.voiceSaveBaseName || view.defaultClipName("voice")) + "-trimmed")
+          view.enqueueMediaSave("audio", trimmedPath, saveFolder, trimName, false, true)
+        }
+        view._deliverVoicePath(trimmedPath)
+      }, 65000)
+      return
+    }
+    if (view.saveRecordings && (view.voiceSaveDirty || !view.voiceSavedFilename)) {
+      var folder = view.voiceSaveFolder || view.audioRecordingsDir || "~/Signal Recordings"
+      var fname = view.voiceSaveFileName || view.voiceSaveBaseName || view.defaultClipName("voice")
+      view.enqueueMediaSave("audio", path, folder, fname, false, false)
+    }
+    view._deliverVoicePath(path)
+  }
 
   function callFailed(err, fallback) {
     view.error = Model.singleLine(err || fallback, 200)
@@ -267,9 +1266,13 @@ Item {
 
   property var siblings: []              // every tab of the chat window: [{key, name, unread}]
 
-  // Esc peels one layer at a time: help → picker → menus and confirmations →
+  // Esc peels one layer at a time: recording → video → help → picker → menus and confirmations →
   // text selection → message actions → quote → the window.
   function handleEscape() {
+    if (view.videoRecorderOpen) { videoRecorderBar.cancelAll(); composer.forceActiveFocus(); return true }
+    if (view.voiceRecording) { view.cancelVoiceRecord(); composer.forceActiveFocus(); return true }
+    if (view.voiceRecorderOpen || view.draftVoicePath.length > 0) { view.closeVoiceRecorder(); composer.forceActiveFocus(); return true }
+    if (view.activeVideoKey.length > 0) { view.activeVideoKey = ""; composer.forceActiveFocus(); return true }
     if (view.helpOpen) { view.helpOpen = false; composer.forceActiveFocus(); return true }
     if (view.pickerOpen) { view.pickerOpen = false; composer.forceActiveFocus(); return true }
     if (view.chatMenuOpen) { view.chatMenuOpen = false; view.confirmDeleteChat = false; composer.forceActiveFocus(); return true }
@@ -292,7 +1295,7 @@ Item {
 
   property bool helpOpen: false
   readonly property var legendKeys: [
-    { key: "Enter", does: "send" }, { key: "Shift+Enter", does: "new line" }, { key: "Ctrl+V", does: "paste, pictures and files too" },
+    { key: "Enter", does: "send" }, { key: "Shift+Enter", does: "new line" }, { key: "Ctrl+V", does: "paste" },
     { key: "Ctrl+O", does: "attach" }, { key: "Esc", does: "close" }
   ]
   readonly property var helpSections: [
@@ -301,7 +1304,9 @@ Item {
       { key: "drag", does: "select text; Ctrl+C or right-click copies" }, { key: "click picture", does: "open it larger" } ] },
     { title: "Writing", rows: [
       { key: "Enter", does: "send" }, { key: "Shift+Enter", does: "new line" }, { key: ":smile:  :D", does: "become emoji after a space" },
-      { key: "Ctrl+V", does: "paste text, a picture, or copied files" }, { key: "Ctrl+O", does: "attachment picker" } ] },
+      { key: "Ctrl+V", does: "paste text, a picture, or copied files" }, { key: "Ctrl+O", does: "attachment picker" },
+      { key: "Ctrl+Shift+V", does: "record or stop a voice message" },
+      { key: "Ctrl+Shift+R", does: "record a video message" } ] },
     { title: "Window", rows: [
       { key: "Ctrl+Tab", does: "next chat (Shift: previous)" }, { key: "Esc", does: "close one layer, then the chat" },
       { key: "Ctrl+T", does: "telemetry on or off" },
@@ -336,6 +1341,8 @@ Item {
         if (Number(have.ts) === Number(row.ts) && !!have.outgoing === !!row.outgoing) {
           if (have.body !== row.body || have.status !== row.status || have.reactions !== row.reactions || have.edited !== row.edited
               || have.deleted !== row.deleted || have.image !== row.image || have.filesText !== row.filesText || have.quote !== row.quote
+              || have.audio !== row.audio || have.audioName !== row.audioName || have.audioVoiceNote !== row.audioVoiceNote || have.audioSize !== row.audioSize
+              || have.video !== row.video || have.videoName !== row.videoName || have.videoW !== row.videoW || have.videoH !== row.videoH || have.videoSize !== row.videoSize
               || have.newDay !== row.newDay || have.firstOfRun !== row.firstOfRun || have.who !== row.who
               || have.tick !== row.tick || have.expiresIn !== row.expiresIn
               || have.previewUrl !== row.previewUrl || have.previewTitle !== row.previewTitle
@@ -368,6 +1375,10 @@ Item {
   property alias draft: composer.text
 
   function load(key, name) {
+    view.stopAllMedia()
+    if (view.voiceRecording && view.conversationKey !== key) view.cancelVoiceRecord()
+    if (view.draftVoicePath.length > 0 && view.conversationKey !== key) view.discardVoiceDraft()
+    if (view.videoRecorderOpen && view.conversationKey !== key) videoRecorderBar.cancelAll()
     if (view.conversationKey && view.conversationKey !== key) {
       if (composer.text.length > 0) view.drafts[view.conversationKey] = composer.text
       else delete view.drafts[view.conversationKey]
@@ -517,6 +1528,34 @@ Item {
 
   // Service.qml feeds bridge events here; anything about this conversation refreshes the thread.
   function onEvent(name, data) {
+    if (name === "micMeterLevel") {
+      if (!view.videoRecorderOpen || !data) return
+      var ml = Number(data.level) || 0
+      view.videoMicLevels = Calls.pushLevel(view.videoMicLevels, ml, 48)
+      view.videoMicCurrentLevel = ml
+      if (ml > view.videoMicPeakLevel) view.videoMicPeakLevel = ml
+      return
+    }
+    if (name === "voiceRecordLevel") {
+      if (!view.voiceRecording || !data || (view.voiceRecId && data.id !== view.voiceRecId)) return
+      var lvl = Number(data.level) || 0
+      view.voiceRecLevels = Calls.pushLevel(view.voiceRecLevels, lvl, 48)
+      view.voiceRecCurrentLevel = lvl
+      if (lvl > view.voiceRecPeakLevel) view.voiceRecPeakLevel = lvl
+      view.applyVoiceTelemetry(data)
+      return
+    }
+    if (name === "voiceRecord") {
+      if (data && data.recording === false && view.voiceRecording) {
+        view.voiceRecording = false
+        view.voiceRecPaused = false
+        view.voiceRecId = ""
+        view.voiceRecLevels = []
+      } else if (data && data.recording === true && view.voiceRecording) {
+        view.applyVoiceTelemetry(data)
+      }
+      return
+    }
     if (!data || data.conversation !== view.conversationKey) return
     if (name === "typing") {
       view.typingName = data.typing ? Model.singleLine(data.senderName || "", 40) : ""
@@ -542,6 +1581,10 @@ Item {
   Timer { id: typingTimeout; interval: 15000; onTriggered: view.typingName = "" }
 
   function send() {
+    if (view.draftVoicePath.length > 0 && view.attachments.length === 0) {
+      view.sendVoiceDraft(voiceRecorderBar.trimStartMs, voiceRecorderBar.effectiveTrimEndMs, voiceRecorderBar.isTrimmed)
+      return
+    }
     var params = Model.sendParams(view.conversationKey, composer.text, view.attachments, view.quote)
     if (!params || view.sending) return
     view.error = ""
@@ -798,9 +1841,11 @@ Item {
       Button {
         objectName: "telemetryToggle"
         iconText: "\u{F0430}"
-        tooltipText: view.telemetry ? "Hide telemetry (Ctrl+T)" : "Show telemetry (Ctrl+T)"
+        tooltipText: !view.telemetry ? "Show telemetry (Ctrl+T)"
+                     : view.teleHiddenBySize ? "Telemetry hidden while window is compact (Ctrl+T)"
+                     : "Hide telemetry (Ctrl+T)"
         visible: view.conversationKey.length > 0
-        selected: view.telemetry
+        selected: view.telemetry && !view.teleHiddenBySize
         onClicked: view.toggleTelemetry()
       }
       Button {
@@ -1100,6 +2145,15 @@ Item {
             required property string image
             required property real imageW
             required property real imageH
+            required property string audio
+            required property string audioName
+            required property bool audioVoiceNote
+            required property real audioSize
+            required property string video
+            required property string videoName
+            required property real videoW
+            required property real videoH
+            required property real videoSize
             required property string status
             required property string tick
             required property string expiresIn
@@ -1401,6 +2455,67 @@ Item {
                         }
                       }
                     }
+                    // Audio messages and voice notes: play button right next to the
+                    // audio message, expanding into the same live HudWaveform used by
+                    // voice calls while playing back.
+                    Loader {
+                      active: row.audio.length > 0
+                      visible: active
+                      Layout.preferredWidth: Math.min(Style.space(420), list.width * 0.78)
+                      readonly property string audioKey: row.ts + ":" + row.audio
+                      sourceComponent: AudioMessageCard {
+                        mediaKey: parent.audioKey
+                        filePath: row.audio
+                        title: row.audioName
+                        voiceNote: row.audioVoiceNote
+                        sizeBytes: row.audioSize
+                        outgoing: row.outgoing
+                        fg: view.fg
+                        animMs: view.ms(160)
+                        isCurrent: view.activeAudioKey === parent.audioKey
+                        isPlaying: view.activeAudioKey === parent.audioKey && view.audioPlaying
+                        positionMs: view.activeAudioKey === parent.audioKey ? view.audioPositionMs : 0
+                        durationMs: view.audioDurationFor(row.audio, parent.audioKey)
+                        liveLevels: view.activeAudioKey === parent.audioKey ? view.audioLiveLevels : []
+                        currentLevel: view.activeAudioKey === parent.audioKey ? view.audioCurrentLevel : 0
+                        peakLevel: view.activeAudioKey === parent.audioKey ? view.audioPeakLevel : 0
+                        loadingLevels: view.audioWaveLoading[row.audio] === true
+                        onTogglePlay: view.toggleAudio(parent.audioKey, row.audio)
+                        onSeekRatio: function(ratio) { view.seekAudio(parent.audioKey, ratio) }
+                        onOpenExternal: view.execArgv(["xdg-open", row.audio])
+                      }
+                    }
+                    // Video attachments: poster frame at rest, inline QtMultimedia
+                    // playback on click (matching Signal Desktop).
+                    Loader {
+                      active: row.video.length > 0
+                      visible: active
+                      Layout.preferredWidth: Math.min(Style.space(380), list.width * 0.72)
+                      readonly property string videoKey: row.ts + ":" + row.video
+                      readonly property var posterInfo: view.videoPosterCache[row.video] || null
+                      readonly property var waveInfo: view.audioWaveCache[row.video] || null
+                      onActiveChanged: if (active) view.ensureVideoPoster(row.video)
+                      Component.onCompleted: if (active) view.ensureVideoPoster(row.video)
+                      sourceComponent: VideoMessageCard {
+                        mediaKey: parent.videoKey
+                        filePath: row.video
+                        title: row.videoName
+                        videoW: row.videoW > 0 ? row.videoW : (parent.posterInfo ? parent.posterInfo.width : 0)
+                        videoH: row.videoH > 0 ? row.videoH : (parent.posterInfo ? parent.posterInfo.height : 0)
+                        sizeBytes: row.videoSize
+                        posterPath: parent.posterInfo ? parent.posterInfo.poster : ""
+                        posterDurationMs: parent.posterInfo ? parent.posterInfo.durationMs : 0
+                        active: view.activeVideoKey === parent.videoKey
+                        outgoing: row.outgoing
+                        audioLevels: parent.waveInfo ? parent.waveInfo.levels : []
+                        audioFrameMs: parent.waveInfo ? parent.waveInfo.frameMs : 50
+                        fg: view.fg
+                        animMs: view.ms(160)
+                        onActivate: view.activateVideo(parent.videoKey, row.video)
+                        onDeactivate: if (view.activeVideoKey === parent.videoKey) view.activeVideoKey = ""
+                        onOpenExternal: view.execArgv(["xdg-open", row.video])
+                      }
+                    }
                     // A link preview card (the Link previews setting): picture, title,
                     // description and site, all PlainText. Clicking it opens the link.
                     Rectangle {
@@ -1486,7 +2601,7 @@ Item {
                       }
                     }
                     Text {
-                      visible: row.filesText.length > 0
+                      visible: row.filesText.length > 0 && !((row.audio.length > 0 || row.video.length > 0) && row.filesText.indexOf(", ") < 0)
                       text: "󰁦 " + row.filesText
                       textFormat: Text.PlainText
                       elide: Text.ElideRight
@@ -1971,6 +3086,150 @@ Item {
           }
         }
 
+        // Video message recorder / trim bar above the composer.
+        VideoRecorderBar {
+          id: videoRecorderBar
+          Layout.fillWidth: true
+          open: view.videoRecorderOpen
+          busy: view.videoRecorderBusy || view.sending
+          telemetry: view.telemetry
+          statusMessage: view.videoRecorderStatus
+          capturePath: view.videoCapturePath
+          previewPosterPath: view.videoPreviewPoster
+          previewProxyPath: view.videoPreviewProxy
+          previewAudioLevels: view.videoPreviewAudioLevels
+          previewAudioFrameMs: view.videoPreviewAudioFrameMs
+          micLevels: view.videoMicLevels
+          micCurrentLevel: view.videoMicCurrentLevel
+          micPeakLevel: view.videoMicPeakLevel
+          presets: view.videoRecordPresets.length > 0 ? view.videoRecordPresets : presets
+          saveEnabled: view.saveRecordings
+          muteScrubAudio: view.muteScrubAudio
+          defaultSaveFolder: view.videoRecordingsDir
+          saveFolder: view.videoSaveFolder || view.videoRecordingsDir
+          saveFileName: view.videoSaveFileName
+          savingClip: view.videoSaving
+          savedFilename: view.videoSavedFilename
+          savedDir: view.videoSavedDir
+          savedFileCount: view.videoSavedPaths.length
+          saveError: view.videoSaveError
+          saveDirty: view.videoSaveDirty
+          trimmedSaved: view.videoTrimmedSaved
+          cliPath: view.cliPath
+          fg: view.fg
+          animMs: view.ms(160)
+          onRequestClose: { view.setMicMeter(false); posterRetryTimer.stop(); view.resetVideoSaveState(false); view.videoRecorderOpen = false; view.videoCapturePath = ""; view.videoPreviewPoster = ""; view.videoPreviewProxy = ""; view.videoPreviewAudioLevels = []; view.videoRecorderStatus = "" }
+          onRequestPrepare: { view.resetVideoSaveState(false); view.videoPreviewPoster = ""; view.videoPreviewProxy = ""; view.videoPreviewAudioLevels = []; view.prepareVideoCapture() }
+          onRequestDiscard: function(p, delSaved) { view.discardVideoCapture(p, delSaved); view.resetVideoSaveState(false); view.videoPreviewPoster = ""; view.videoPreviewProxy = ""; view.videoPreviewAudioLevels = [] }
+          onRequestPreviewAssets: function(p) { view.fetchVideoPreviewAssets(p, true) }
+          onRequestFrameAt: function(p, atMs) { view.fetchVideoFrameAt(p, atMs) }
+          onRequestMicMeter: function(on) { view.setMicMeter(on) }
+          onRequestFinalizeAndSend: function(p, q, s, e) { view.finalizeAndSendVideo(p, q, s, e) }
+          onToggleSaveEnabled: function(on) { view.requestSaveRecordings(on) }
+          onToggleMuteScrub: function(muted) { view.requestMuteScrubAudio(muted) }
+          onSaveFileNameEdited: function(name) {
+            view.videoSaveFileName = name
+            view.videoSaveNameEdited = true
+            view.videoSaveDirty = true
+            view.videoTrimmedSaved = false
+          }
+          onSaveFolderChosen: function(dir, setDefault) {
+            view.videoSaveFolder = dir
+            view.videoSaveDirty = true
+            view.videoTrimmedSaved = false
+            if (setDefault) view.requestVideoRecordingsDir(dir)
+          }
+          onTrimRangeChanged: function(s, e, trimmed) {
+            view.videoTrimmedSaved = false
+            if (!view.videoSaveNameEdited && view.videoSaveBaseName.length > 0) {
+              view.videoSaveFileName = trimmed ? (view.videoSaveBaseName + "-trimmed") : view.videoSaveBaseName
+            }
+          }
+          onRequestSaveClip: function(p, q, s, e, trimmed, dir, name, setDefault) {
+            view.saveVideoClip(p, q, s, e, trimmed, dir, name, setDefault)
+          }
+        }
+
+        // Voice note recording / preview bar above the composer.
+        VoiceRecorderBar {
+          id: voiceRecorderBar
+          Layout.fillWidth: true
+          open: view.voiceRecorderOpen
+          recording: view.voiceRecording
+          paused: view.voiceRecPaused
+          busy: view.voiceBusy || view.sending
+          durationMs: view.voiceRecDurationMs
+          estimatedBytes: view.voiceRecEstBytes
+          maxBytes: view.voiceRecMaxBytes
+          maxDurationMs: view.voiceRecMaxDurationMs
+          remainingMs: view.voiceRecRemainingMs
+          codec: view.voiceRecCodec
+          limitReached: view.voiceRecLimitReached
+          telemetry: view.telemetry
+          micName: view.voiceRecMic
+          liveLevels: view.voiceRecLevels
+          currentLevel: view.voiceRecCurrentLevel
+          peakLevel: view.voiceRecPeakLevel
+          draftPath: view.draftVoicePath
+          draftDurationMs: view.draftVoiceDurationMs
+          draftSizeBytes: view.draftVoiceSizeBytes
+          previewPlaying: view.draftVoicePath.length > 0 && view.activeAudioKey === ("draft:" + view.draftVoicePath) && view.audioPlaying
+          previewPositionMs: view.draftVoicePath.length > 0 && view.activeAudioKey === ("draft:" + view.draftVoicePath) ? view.audioPositionMs : 0
+          previewLevels: view.draftVoicePath.length > 0 && view.activeAudioKey === ("draft:" + view.draftVoicePath) ? view.audioLiveLevels : []
+          previewCurrentLevel: view.draftVoicePath.length > 0 && view.activeAudioKey === ("draft:" + view.draftVoicePath) ? view.audioCurrentLevel : 0
+          previewPeakLevel: view.draftVoicePath.length > 0 && view.activeAudioKey === ("draft:" + view.draftVoicePath) ? view.audioPeakLevel : 0
+          saveEnabled: view.saveRecordings
+          muteScrubAudio: view.muteScrubAudio
+          defaultSaveFolder: view.audioRecordingsDir
+          saveFolder: view.voiceSaveFolder || view.audioRecordingsDir
+          saveFileName: view.voiceSaveFileName
+          savingClip: view.voiceSaving
+          savedFilename: view.voiceSavedFilename
+          savedDir: view.voiceSavedDir
+          savedFileCount: view.voiceSavedPaths.length
+          saveError: view.voiceSaveError
+          saveDirty: view.voiceSaveDirty
+          trimmedSaved: view.voiceTrimmedSaved
+          cliPath: view.cliPath
+          fg: view.fg
+          animMs: view.ms(160)
+          onStartRecord: view.startVoiceRecord()
+          onCloseRecorder: view.closeVoiceRecorder()
+          onPauseRecord: view.pauseVoiceRecord()
+          onResumeRecord: view.resumeVoiceRecord()
+          onStopRecord: function(sendNow) { view.stopVoiceRecord(sendNow) }
+          onCancelRecord: view.cancelVoiceRecord()
+          onTogglePreviewPlay: view.toggleAudio("draft:" + view.draftVoicePath, view.draftVoicePath)
+          onSeekPreview: function(ratio) { view.seekAudio("draft:" + view.draftVoicePath, ratio) }
+          onScrubPreview: function(ratio, active) { view.scrubVoiceDraft(ratio, active) }
+          onSendDraft: function(s, e, trimmed) { view.sendVoiceDraft(s, e, trimmed) }
+          onRetakeDraft: view.retakeVoiceDraft()
+          onDiscardDraft: function(delSaved) { view.discardVoiceDraft(delSaved) }
+          onToggleSaveEnabled: function(on) { view.requestSaveRecordings(on) }
+          onToggleMuteScrub: function(muted) { view.requestMuteScrubAudio(muted) }
+          onSaveFileNameEdited: function(name) {
+            view.voiceSaveFileName = name
+            view.voiceSaveNameEdited = true
+            view.voiceSaveDirty = true
+            view.voiceTrimmedSaved = false
+          }
+          onSaveFolderChosen: function(dir, setDefault) {
+            view.voiceSaveFolder = dir
+            view.voiceSaveDirty = true
+            view.voiceTrimmedSaved = false
+            if (setDefault) view.requestAudioRecordingsDir(dir)
+          }
+          onTrimRangeChanged: function(s, e, trimmed) {
+            view.voiceTrimmedSaved = false
+            if (!view.voiceSaveNameEdited && view.voiceSaveBaseName.length > 0) {
+              view.voiceSaveFileName = trimmed ? (view.voiceSaveBaseName + "-trimmed") : view.voiceSaveBaseName
+            }
+          }
+          onRequestSaveClip: function(p, s, e, trimmed, dir, name, setDefault) {
+            view.saveVoiceClip(p, s, e, trimmed, dir, name, setDefault)
+          }
+        }
+
         // The line above the composer. While a message is being encrypted and
         // sent a light runs along it; it is a plain hairline the rest of the time,
         // and the same height either way, so nothing shifts when a send starts.
@@ -2007,6 +3266,37 @@ Item {
           Layout.fillWidth: true
           spacing: Style.space(6)
           Button { Layout.alignment: Qt.AlignBottom; bordered: true; iconText: "󰁦"; tooltipText: "Attach a file (Ctrl+O)"; onClicked: view.pickerOpen ? (view.pickerOpen = false) : view.pickAttachment() }
+          Button {
+            objectName: "voiceRecordButton"
+            Layout.alignment: Qt.AlignBottom
+            bordered: true
+            iconText: view.voiceRecording ? "\u{F04DB}" : "\u{F036C}"
+            selected: view.voiceRecorderOpen || view.voiceRecording
+            enabled: view.linked && !view.sending && !view.voiceBusy && !view.callLive && view.voiceRecordAvailable
+            opacity: enabled ? 1 : 0.45
+            foreground: view.voiceRecording ? Commons.Color.urgent : (view.voiceRecorderOpen ? Commons.Color.accent : Commons.Color.foreground)
+            tooltipText: view.voiceRecording ? "Stop recording voice message (Ctrl+Shift+V)"
+                         : view.voiceRecorderOpen ? "Close voice recorder (Esc)"
+                         : view.callLive ? "Voice recording unavailable during a call"
+                         : !view.voiceRecordAvailable ? ("Voice recording unavailable: " + (view.voiceRecordReason || "no audio"))
+                         : "Record a voice message (Ctrl+Shift+V)"
+            onClicked: view.openVoiceRecorder()
+          }
+          Button {
+            objectName: "videoRecordButton"
+            Layout.alignment: Qt.AlignBottom
+            bordered: true
+            iconText: "󰕧"
+            selected: view.videoRecorderOpen
+            enabled: view.linked && !view.sending && !view.videoRecorderBusy && !view.callLive && view.videoRecordAvailable
+            opacity: enabled ? 1 : 0.45
+            foreground: view.videoRecorderOpen ? Commons.Color.accent : Commons.Color.foreground
+            tooltipText: view.videoRecorderOpen ? "Close video recorder (Esc)"
+                         : view.callLive ? "Video recording unavailable during a call"
+                         : !view.videoRecordAvailable ? ("Video recording unavailable: " + (view.videoRecordReason || "ffmpeg required"))
+                         : "Record a video message (Ctrl+Shift+R)"
+            onClicked: view.openVideoRecorder()
+          }
           QQC.ScrollView {
             id: composerScroll
             Layout.fillWidth: true
@@ -2092,6 +3382,12 @@ Item {
                 } else if (ctrl && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_C) {
                   view.startCall()
                   event.accepted = true
+                } else if (ctrl && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_V) {
+                  view.openVoiceRecorder()
+                  event.accepted = true
+                } else if (ctrl && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_R) {
+                  view.openVideoRecorder()
+                  event.accepted = true
                 } else if (ctrl && (event.modifiers & Qt.ShiftModifier) && view.callLive
                            && (event.key === Qt.Key_H || event.key === Qt.Key_M)) {
                   var ringing = Calls.isRingingIn(view.activeCall)
@@ -2107,7 +3403,7 @@ Item {
             bordered: true
             iconText: "󰒊"
             text: "Send"
-            readonly property bool ready: !view.sending && view.linked && (composer.text.trim().length > 0 || view.attachments.length > 0)
+            readonly property bool ready: !view.sending && view.linked && (composer.text.trim().length > 0 || view.attachments.length > 0 || view.draftVoicePath.length > 0)
             enabled: ready
             opacity: ready ? 1 : 0.5
             foreground: ready ? Commons.Color.accent : Commons.Color.foreground
@@ -2146,12 +3442,12 @@ Item {
             Layout.fillWidth: true
             Layout.preferredWidth: 0
             Layout.alignment: Qt.AlignVCenter
-            spacing: Style.space(12)
+            spacing: Style.space(10)
             Repeater {
               model: view.legendKeys
               delegate: Row {
                 required property var modelData
-                spacing: Style.space(6)
+                spacing: Style.space(5)
                 KeyCap { label: modelData.key; foreground: view.fg }
                 Text {
                   anchors.verticalCenter: parent.verticalCenter
@@ -2184,7 +3480,8 @@ Item {
       Loader {
         id: railLoader
         Layout.fillHeight: true
-        Layout.preferredWidth: Style.space(212)
+        Layout.preferredWidth: view.railWidth
+        Behavior on Layout.preferredWidth { NumberAnimation { duration: view.ms(140); easing.type: Easing.OutCubic } }
         active: view.railShown
         visible: active
         sourceComponent: TelemetryRail {

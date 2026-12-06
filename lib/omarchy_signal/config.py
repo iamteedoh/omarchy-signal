@@ -130,6 +130,11 @@ class Config:
     device_name: str = "omarchy-signal"
     update_check: bool = True              # ask the plugin's git remote once a day whether a newer release exists
     save_dir: str = "~/Downloads"          # where "save" puts received attachments
+    save_recordings: bool = True           # save recorded audio/video messages locally once recording stops
+    mute_scrub_audio: bool = False         # silence audio preview while scrubbing trim handles
+    recordings_dir: str = "~/Signal Recordings"        # legacy shared fallback folder
+    audio_recordings_dir: str = "~/Signal Recordings"  # default folder for saved audio recordings
+    video_recordings_dir: str = "~/Signal Recordings"  # default folder for saved video recordings
     log_level: str = "info"
     trust_new_identities: str = "on-first-use"  # passed to signal-cli verbatim (allow-listed)
 
@@ -193,6 +198,11 @@ class Config:
             cfg.qr_style = "auto"
         cfg.notification_timeout_ms = max(1000, min(120000, cfg.notification_timeout_ms))
         cfg.history_retain_days = max(0, cfg.history_retain_days)
+        if "recordings_dir" in flat and flat["recordings_dir"]:
+            if "audio_recordings_dir" not in flat:
+                cfg.audio_recordings_dir = cfg.recordings_dir
+            if "video_recordings_dir" not in flat:
+                cfg.video_recordings_dir = cfg.recordings_dir
         return cfg
 
 
@@ -233,6 +243,14 @@ SETTINGS: list[dict] = [
      "help": "Picture tiles in the attachment picker; off shows a plain file list"},
     {"section": "Chats & media", "key": "save_dir", "label": "Save attachments to", "type": "path",
      "help": "Folder used by the attachment menu's save action"},
+    {"section": "Chats & media", "key": "save_recordings", "label": "Save recorded audio & video", "type": "bool",
+     "help": "Save recorded voice and video clips locally once recording stops (trimmed clips save as new files)"},
+    {"section": "Chats & media", "key": "mute_scrub_audio", "label": "Mute when scrubbing", "type": "bool",
+     "help": "Silence audio playback while dragging trim handles on voice and video previews"},
+    {"section": "Chats & media", "key": "audio_recordings_dir", "label": "Save audio clips to", "type": "path",
+     "help": "Default folder for saved audio recordings"},
+    {"section": "Chats & media", "key": "video_recordings_dir", "label": "Save video clips to", "type": "path",
+     "help": "Default folder for saved video recordings"},
     {"section": "Chats & media", "key": "emoji_autoconvert", "label": "Convert :smile: and :D to emoji", "type": "bool",
      "help": "As you type (after the space) and on send; off sends them exactly as written"},
     {"section": "Chats & media", "key": "message_layout", "label": "Message layout", "type": "choice",

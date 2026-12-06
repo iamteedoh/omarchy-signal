@@ -205,6 +205,21 @@ def cmd_float_window(args) -> int:
     if not address:
         return 1
     w, h = max(320, args.width), max(240, args.height)
+    # Clamp to the focused monitor's logical work area so a tall telemetry
+    # default never runs off a smaller laptop screen.
+    try:
+        mons = _json.loads(subprocess.run([hyprctl, "monitors", "-j"], capture_output=True, text=True, timeout=5, check=False).stdout or "[]")
+        mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+    except (ValueError, IndexError):
+        mon = None
+    if mon:
+        scale = float(mon.get("scale") or 1.0) or 1.0
+        mw = int(round((mon.get("width") or 0) / scale))
+        mh = int(round((mon.get("height") or 0) / scale))
+        if mw > 400:
+            w = min(w, max(420, min(mw - 48, int(round(mw * 0.90)))))
+        if mh > 360:
+            h = min(h, max(340, min(mh - 72, int(round(mh * 0.85)))))
     if not re.fullmatch(r"0x[0-9a-f]+", address):
         return 1
     win = f'address:{address}'
@@ -221,11 +236,6 @@ def cmd_float_window(args) -> int:
         # Cascade: the n-th window sits a little down and right of the last, so
         # several chats parked together (scratchpad) stay individually clickable.
         step = 36 * max(0, min(args.offset, 12))
-        try:
-            mons = _json.loads(subprocess.run([hyprctl, "monitors", "-j"], capture_output=True, text=True, timeout=5, check=False).stdout or "[]")
-            mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
-        except (ValueError, IndexError):
-            mon = None
         if mon:
             mx, my = int(mon.get("x", 0)), int(mon.get("y", 0))
             mw, mh = int(mon.get("width", 0) / max(0.01, float(mon.get("scale", 1)))), int(mon.get("height", 0) / max(0.01, float(mon.get("scale", 1))))
@@ -642,6 +652,150 @@ def cmd_settings(args) -> int:
         return 0
 
 
+def cmd_save_media(args) -> int:
+    """Copy a recorded voice or video clip into a user-chosen folder under
+    $HOME, optionally renaming it and/or updating the default recordings folder.
+
+    Runs outside the bridge's ProtectHome=read-only sandbox so the user can save
+    clips anywhere in their home directory (e.g. ~/Signal Recordings, ~/Videos).
+    Never overwrites an existing file: if the target name exists, appends -2, -3…
+    """
+    import secrets
+    from .config import save_config
+    from .sanitize import InvalidAttachment, safe_attachment_path, safe_filename
+
+    paths = _paths()
+    cfg = Config.load(paths)
+
+    def _fail(msg: str) -> int:
+        if args.json:
+            _print_json({"ok": False, "error": msg})
+        else:
+            print(f"omarchy-signal save-media: {msg}", file=sys.stderr)
+        return 1
+
+    # Optional delete mode: remove previously saved recording file(s) under $HOME
+    # when the user chooses "Discard & delete file" from the preview bar.
+    delete_targets = list(getattr(args, "delete", None) or [])
+    if delete_targets:
+        home = Path.home().resolve()
+        allowed_exts = {".m4a", ".wav", ".mp4", ".mkv", ".webm", ".ogg", ".oga", ".opus", ".aac", ".mp3", ".mov"}
+        deleted: list[str] = []
+        for raw in delete_targets:
+            try:
+                p = Path(raw).expanduser()
+                if not p.is_absolute():
+                    p = home / p
+                real = p.resolve(strict=False)
+            except (OSError, RuntimeError) as exc:
+                return _fail(f"invalid path: {exc}")
+            if real == home or home not in real.parents:
+                return _fail("refusing to delete files outside your home directory")
+            if real.suffix.lower() not in allowed_exts:
+                return _fail("refusing to delete non-media file")
+            if real.is_symlink() or real.is_dir():
+                return _fail("refusing to delete directory or symlink")
+            if real.is_file():
+                try:
+                    real.unlink()
+                    deleted.append(str(real))
+                except OSError as exc:
+                    return _fail(f"cannot delete file: {exc}")
+        if args.json:
+            _print_json({"ok": True, "deleted": deleted})
+        else:
+            for item in deleted:
+                print(item)
+        return 0
+
+    if not args.source:
+        return _fail("--source is required when saving a recording")
+
+    try:
+        src = safe_attachment_path(args.source, max_bytes=2 * 1024 * 1024 * 1024)
+    except InvalidAttachment as exc:
+        return _fail(str(exc))
+
+    kind = (getattr(args, "kind", "") or "").strip().lower()
+    if kind not in ("audio", "video"):
+        kind = "video" if src.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov", ".m4v") else "audio"
+
+    default_for_kind = (cfg.video_recordings_dir if kind == "video" else cfg.audio_recordings_dir) or cfg.recordings_dir or "~/Signal Recordings"
+    raw_dir = (args.dir or "").strip() or default_for_kind
+    home = Path.home().resolve()
+    try:
+        expanded = Path(raw_dir).expanduser()
+        if not expanded.is_absolute():
+            expanded = home / expanded
+        target_dir = expanded.resolve()
+    except (OSError, RuntimeError) as exc:
+        return _fail(f"invalid folder: {exc}")
+
+    if target_dir != home and home not in target_dir.parents:
+        return _fail("save folder must be inside your home directory")
+
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return _fail(f"cannot create folder: {exc}")
+
+    raw_name = (args.name or "").strip()
+    ext = src.suffix.lower() if src.suffix and len(src.suffix) <= 10 else ""
+    base = safe_filename(raw_name, fallback=src.stem or "recording")
+    if ext and not base.lower().endswith(ext):
+        base = f"{base}{ext}"
+
+    stem = Path(base).stem or "recording"
+    suffix = Path(base).suffix or ext
+    dest = target_dir / f"{stem}{suffix}"
+    n = 2
+    while dest.exists() and n < 10000:
+        dest = target_dir / f"{stem}-{n}{suffix}"
+        n += 1
+
+    tmp = target_dir / f".omarchy-signal-save-{os.getpid()}-{secrets.token_hex(4)}.tmp"
+    try:
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        return _fail(f"cannot save file: {exc}")
+
+    if target_dir == home:
+        display_dir = "~"
+    else:
+        display_dir = "~/" + str(target_dir.relative_to(home))
+
+    default_updated = False
+    if args.set_default:
+        if kind == "video":
+            cfg.video_recordings_dir = display_dir
+        else:
+            cfg.audio_recordings_dir = display_dir
+        cfg = Config.from_dict({k: getattr(cfg, k) for k in cfg.__dataclass_fields__})
+        save_config(cfg, paths)
+        default_updated = True
+        async def _reload(client, hello):
+            await client.request("reloadConfig")
+        with contextlib.suppress(BridgeUnavailable, BridgeError, OSError):
+            asyncio.run(_with_client(_reload))
+
+    if args.json:
+        _print_json({
+            "ok": True,
+            "kind": kind,
+            "path": str(dest),
+            "filename": dest.name,
+            "dir": display_dir,
+            "defaultUpdated": default_updated,
+        })
+    else:
+        print(str(dest))
+    return 0
+
+
 def cmd_bridge(args) -> int:
     from .bridge import main as bridge_main
     return bridge_main(["--stderr"] if args.stderr else [])
@@ -913,6 +1067,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("key", nargs="?")
     s.add_argument("value", nargs="?")
     s.set_defaults(fn=cmd_settings)
+
+    s = sub.add_parser("save-media", help=argparse.SUPPRESS)
+    s.add_argument("--source", default="", help="recorded audio or video file to save")
+    s.add_argument("--delete", action="append", default=[], help="delete saved recording file(s) under $HOME")
+    s.add_argument("--kind", choices=["audio", "video"], default="", help="media kind (audio or video) for default folder selection")
+    s.add_argument("--dir", dest="dir", default="", help="destination folder under $HOME")
+    s.add_argument("--name", default="", help="destination file name (with or without extension)")
+    s.add_argument("--set-default", action="store_true", help="also set this folder as the default folder for this media kind")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_save_media)
 
     s = sub.add_parser("demo", help="show a sample notification popup (nothing is sent)")
     s.add_argument("text", nargs="?")

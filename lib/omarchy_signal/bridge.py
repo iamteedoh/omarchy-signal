@@ -40,6 +40,7 @@ from .audio import AudioError
 from .calls import CallManager
 from .config import Config, Paths
 from .envelope import Attachment, Event, Preview, parse_receive
+from .media import MediaCache, MicMeter, VideoManager, VoiceRecorder
 from .rpc import JsonRpcClient, RpcClosed, RpcError
 from .sanitize import (E164, InvalidAttachment, InvalidRecipient, Recipient, classify_recipient,
                        clean_name, clean_text, parse_conversation_key, safe_attachment_path)
@@ -240,14 +241,21 @@ class Bridge:
         self.started_at = time.time()
         self.calls = CallManager(self)
         self.supervisor.on_exit = self.calls.on_stopped
+        self.media = MediaCache(paths.run_dir / "posters")
+        self.recorder = VoiceRecorder(paths.attachments_dir / "voice-notes", on_level=self._on_voice_level)
+        self.video = VideoManager(paths.attachments_dir / "video-notes", paths.run_dir / "posters")
+        self.mic_meter = MicMeter(on_level=self._on_mic_meter_level)
         self._preview_slots = asyncio.Semaphore(2)
         self._active_preview_jobs: set[Path] = set()
+        self._voice_level_tasks: set[asyncio.Task] = set()
 
     # -- lifecycle ---------------------------------------------------------
 
     async def run(self) -> None:
         self.paths.ensure()
         self._sweep_outgoing_previews()
+        self.recorder.sweep_orphan_pcm()
+        self.video.sweep_orphan_raw()
         if self.cfg.history_enabled:
             self._gc_own_preview_images()
         sock_path = self.paths.socket
@@ -279,6 +287,10 @@ class Bridge:
                 t.cancel()
             with contextlib.suppress(Exception):
                 await self.calls.shutdown()
+            with contextlib.suppress(Exception):
+                await self.recorder.cancel()
+            with contextlib.suppress(Exception):
+                await self.mic_meter.stop()
             await self.supervisor.stop()
             sup_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -395,6 +407,8 @@ class Bridge:
             if real.parent == base_resolved and real not in keep:
                 with contextlib.suppress(OSError):
                     real.unlink()
+        self.recorder.gc(keep)
+        self.video.gc(keep)
 
     def _sweep_outgoing_previews(self) -> None:
         """Drop stale temp dirs and files left by a timed-out or crashed preview fetch."""
@@ -464,12 +478,19 @@ class Bridge:
             "windowOpacity": self.cfg.window_opacity,
             "telemetry": self.cfg.telemetry,
             "linkPreviews": self.cfg.link_previews,
+            "saveRecordings": self.cfg.save_recordings,
+            "muteScrubAudio": self.cfg.mute_scrub_audio,
+            "recordingsDir": self.cfg.recordings_dir,
+            "audioRecordingsDir": self.cfg.audio_recordings_dir,
+            "videoRecordingsDir": self.cfg.video_recordings_dir,
             "updateCheck": self.cfg.update_check,
             "notificationSound": os.path.expanduser(self.cfg.notification_sound) if self.cfg.notification_sound and os.path.isfile(os.path.expanduser(self.cfg.notification_sound)) else "",
             "account": self.account,
             "notificationTimeoutMs": self.cfg.notification_timeout_ms,
             "linking": self._link_task is not None and not self._link_task.done(),
             "calls": self.calls.status(),
+            "voiceRecord": self.recorder.status(),
+            "videoRecord": self.video.status(),
             "ringtone": self._sound_file(self.cfg.ringtone) or self._sound_file(self.cfg.notification_sound),
             "error": self.supervisor.last_error, "uptime": int(time.time() - self.started_at),
         }
@@ -850,6 +871,9 @@ class Bridge:
             params.update(self._target_params(rec))
         if paths:
             params["attachments"] = paths
+        voice_note = bool(p.get("voiceNote", False)) and len(paths) == 1
+        if voice_note:
+            params["voiceNote"] = True
         preview: linkpreview.LinkPreview | None = None
         preview_job_dir: Path | None = None
         if not paths and self.cfg.link_previews and linkpreview.first_link(text):
@@ -903,7 +927,7 @@ class Bridge:
             for path in paths:
                 pth = Path(path)
                 atts.append(Attachment(id="", content_type=_guess_mime(pth), filename=pth.name,
-                                       size=pth.stat().st_size, path=str(pth)))
+                                       size=pth.stat().st_size, path=str(pth), voice_note=voice_note))
             status = "failed" if failures and len(failures) >= max(1, len(result.get("results", [1]))) else "sent"
             sent_previews = [self._keep_preview(preview, ts)] if preview is not None else []
         finally:
@@ -913,6 +937,12 @@ class Bridge:
             if preview_job_dir is not None:
                 self._active_preview_jobs.discard(preview_job_dir)
                 shutil.rmtree(preview_job_dir, ignore_errors=True)
+        if not self.cfg.history_enabled:
+            for path in paths:
+                pth = Path(path)
+                if self.recorder.is_owned_voice_note(pth) or self.video.is_owned_video(pth):
+                    with contextlib.suppress(OSError):
+                        pth.unlink()
         conv = self.store.conversation(rec.key)
         self.store.add_outgoing(rec, ts, f"number:{account}", text, atts, status=status,
                                 quote_text=params.get("quoteMessage", ""), quote_author=p.get("quoteAuthor", ""),
@@ -1421,6 +1451,115 @@ class Bridge:
     async def op_callSetDevice(self, p: dict) -> dict:
         return await self.calls.set_device(p["kind"], p.get("name", ""))
 
+    # -- media & voice notes ------------------------------------------------------
+
+    def _on_voice_level(self, payload: dict[str, Any]) -> None:
+        if not self.subscribers:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._broadcast("voiceRecordLevel", payload))
+        self._voice_level_tasks.add(task)
+        task.add_done_callback(self._voice_level_tasks.discard)
+
+    def _on_mic_meter_level(self, payload: dict[str, Any]) -> None:
+        if not self.subscribers:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._broadcast("micMeterLevel", payload))
+        self._voice_level_tasks.add(task)
+        task.add_done_callback(self._voice_level_tasks.discard)
+
+    # Local media inspection allows larger raw webcam captures (up to 2 GiB)
+    # before compression; op_send still enforces Signal's strict 100 MiB cap.
+    MAX_INSPECT_BYTES = 2 * 1024 * 1024 * 1024
+
+    async def op_audioLevels(self, p: dict) -> dict:
+        path = safe_attachment_path(p["path"], max_bytes=self.MAX_INSPECT_BYTES)
+        return await self.media.get_audio_levels(path)
+
+    async def op_audioTrim(self, p: dict) -> dict:
+        res = await self.recorder.trim(
+            p["path"],
+            trim_start_ms=p.get("trimStartMs", 0),
+            trim_end_ms=p.get("trimEndMs", 0),
+        )
+        self.media.put_audio(Path(res["path"]), {
+            "durationMs": res["durationMs"], "frameMs": res["frameMs"], "levels": res["levels"],
+        })
+        return res
+
+    async def op_videoPoster(self, p: dict) -> dict:
+        path = safe_attachment_path(p["path"], max_bytes=self.MAX_INSPECT_BYTES)
+        at_ms = p.get("atMs", -1)
+        return await self.media.get_video_poster(path, at_ms=at_ms if isinstance(at_ms, int) and at_ms >= 0 else -1)
+
+    async def op_videoScrubProxy(self, p: dict) -> dict:
+        path = safe_attachment_path(p["path"], max_bytes=self.MAX_INSPECT_BYTES)
+        return await self.media.get_video_scrub_proxy(path)
+
+    async def op_voiceRecordStart(self, p: dict) -> dict:
+        if self.calls.list():
+            raise AudioError("cannot record a voice message while a call is active")
+        conv = ""
+        if p.get("conversation"):
+            conv = parse_conversation_key(p["conversation"]).key
+        res = await self.recorder.start(conv, mic=self.calls.mic)
+        await self._broadcast("voiceRecord", self.recorder.status())
+        return res
+
+    async def op_voiceRecordPause(self, p: dict) -> dict:
+        res = await self.recorder.pause()
+        await self._broadcast("voiceRecord", self.recorder.status())
+        return res
+
+    async def op_voiceRecordResume(self, p: dict) -> dict:
+        if self.calls.list():
+            raise AudioError("cannot resume recording while a call is active")
+        res = await self.recorder.resume()
+        await self._broadcast("voiceRecord", self.recorder.status())
+        return res
+
+    async def op_voiceRecordStop(self, p: dict) -> dict:
+        try:
+            res = await self.recorder.stop()
+        finally:
+            await self._broadcast("voiceRecord", self.recorder.status())
+        self.media.put_audio(Path(res["path"]), {
+            "durationMs": res["durationMs"], "frameMs": res["frameMs"], "levels": res["levels"],
+        })
+        return res
+
+    async def op_voiceRecordCancel(self, p: dict) -> dict:
+        res = await self.recorder.cancel(p.get("path", ""))
+        await self._broadcast("voiceRecord", self.recorder.status())
+        return res
+
+    async def op_videoRecordPrepare(self, p: dict) -> dict:
+        return self.video.prepare()
+
+    async def op_videoRecordFinalize(self, p: dict) -> dict:
+        return await self.video.finalize(
+            p["path"],
+            quality=p.get("quality", "best"),
+            trim_start_ms=p.get("trimStartMs", 0),
+            trim_end_ms=p.get("trimEndMs", 0),
+        )
+
+    async def op_videoRecordDiscard(self, p: dict) -> dict:
+        return self.video.discard(p["path"])
+
+    async def op_micMeterStart(self, p: dict) -> dict:
+        return await self.mic_meter.start(mic=self.calls.mic)
+
+    async def op_micMeterStop(self, p: dict) -> dict:
+        return await self.mic_meter.stop()
+
     async def op_shutdown(self, p: dict) -> dict:
         self._shutdown.set()
         return {"stopping": True}
@@ -1484,6 +1623,19 @@ class Bridge:
 
 def _guess_mime(path: Path) -> str:
     import mimetypes
+    ext = path.suffix.lower()
+    overrides = {
+        ".m4a": "audio/aac",
+        ".aac": "audio/aac",
+        ".opus": "audio/ogg",
+        ".ogg": "audio/ogg",
+        ".oga": "audio/ogg",
+        ".webm": "video/webm",
+        ".mkv": "video/x-matroska",
+        ".m4v": "video/mp4",
+    }
+    if ext in overrides:
+        return overrides[ext]
     mime, _ = mimetypes.guess_type(str(path))
     return mime or "application/octet-stream"
 

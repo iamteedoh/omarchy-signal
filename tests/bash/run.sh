@@ -250,7 +250,7 @@ echo "the shell starts no process to talk to the bridge"
 # commands may still be run from QML, each on an explicit user action or once.
 # "settings" is the telemetry switch: it writes config.toml, which the bridge
 # cannot do (its unit mounts the config directory read-only).
-allowed='"(ls-files|paste|raise-window|float-window|sync|update|demo|settings)"'
+allowed='"(ls-files|paste|raise-window|float-window|sync|update|demo|settings|save-media)"'
 spawned=$(grep -nE 'cliPath, *"[a-z-]+"' "${PLUGIN_QML[@]}" | grep -vE "cliPath, *$allowed" || true)
 if [[ -n $spawned ]]; then echo "$spawned"; echo "  FAIL QML runs the CLI for something the socket should carry"; fail=1
 else echo "  ok   only the file picker, clipboard, window placement, update helpers and the telemetry switch run the CLI"; fi

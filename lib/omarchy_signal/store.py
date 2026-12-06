@@ -337,7 +337,17 @@ class Store:
                VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (conversation.key, ts, sender_key, "", body, json.dumps(atts), quote_text, quote_author, quote_ts,
              status, expires_in, expiry(ts, expires_in), _now_ms(), json.dumps([pv.to_json() for pv in previews])))
-        preview = body if body else "[attachment]"
+        if body:
+            preview = body
+        elif atts:
+            first = atts[0]
+            if first.get("voiceNote"):
+                preview = "[voice message]"
+            else:
+                kind = str(first.get("contentType", "")).split("/")[0]
+                preview = f"[{kind}]" if kind in ("image", "video", "audio") else "[attachment]"
+        else:
+            preview = "[attachment]"
         self.upsert_conversation(conversation, last_ts=ts, preview=preview)
 
     def set_status(self, conversation_key: str, ts: int, status: str) -> None:

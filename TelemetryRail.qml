@@ -28,6 +28,9 @@ Flickable {
   readonly property color quiet: Util.alpha(hud.fg, 0.5)
   readonly property var stats: hud.stats
   readonly property bool online: hud.connected && hud.linked
+  readonly property bool compact: rail.height < Style.space(600)
+  readonly property bool showPayload: rail.height >= Style.space(460)
+  readonly property bool showQueue: rail.height >= Style.space(530)
 
   implicitWidth: Style.space(212)
   contentWidth: width
@@ -46,7 +49,7 @@ Flickable {
   Column {
     id: modules
     width: rail.width
-    spacing: Style.space(11)
+    spacing: rail.compact ? Style.space(6) : Style.space(9)
 
     // ---- the connection to the bridge
     HudModule {
@@ -249,6 +252,7 @@ Flickable {
 
     // ---- what is waiting to go out
     HudModule {
+      visible: rail.showPayload
       width: parent.width
       title: "Payload"
       foreground: rail.fg
@@ -277,6 +281,7 @@ Flickable {
 
     // ---- everything else that is waiting, here and in the other chats
     HudModule {
+      visible: rail.showQueue
       width: parent.width
       title: "Queue"
       foreground: rail.fg

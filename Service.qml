@@ -62,6 +62,10 @@ Item {
   property int windowOpacity: 0          // percent; 0 = what the theme uses
   property bool telemetry: true          // the readings beside a conversation
   property bool linkPreviews: false      // show link preview cards (setting, off by default)
+  property bool saveRecordings: true     // save recorded audio & video clips locally by default
+  property bool muteScrubAudio: false    // silence audio preview while scrubbing trim handles
+  property string audioRecordingsDir: "~/Signal Recordings"
+  property string videoRecordingsDir: "~/Signal Recordings"
   property bool updateCheck: true
   property string bridgeVersion: ""
   property var windows: []               // conversation keys open as tabs of the chat window
@@ -83,6 +87,30 @@ Item {
   function setTelemetry(on) {
     root.telemetry = on === true
     root.execArgv([root.cliPath, "settings", "telemetry", root.telemetry ? "true" : "false"])
+  }
+
+  function setSaveRecordings(on) {
+    root.saveRecordings = on === true
+    root.execArgv([root.cliPath, "settings", "save_recordings", root.saveRecordings ? "true" : "false"])
+  }
+
+  function setMuteScrubAudio(on) {
+    root.muteScrubAudio = on === true
+    root.execArgv([root.cliPath, "settings", "mute_scrub_audio", root.muteScrubAudio ? "true" : "false"])
+  }
+
+  function setAudioRecordingsDir(dir) {
+    var clean = String(dir || "").trim()
+    if (!clean) return
+    root.audioRecordingsDir = clean
+    root.execArgv([root.cliPath, "settings", "audio_recordings_dir", clean])
+  }
+
+  function setVideoRecordingsDir(dir) {
+    var clean = String(dir || "").trim()
+    if (!clean) return
+    root.videoRecordingsDir = clean
+    root.execArgv([root.cliPath, "settings", "video_recordings_dir", clean])
   }
 
   onWindowsChanged: { root.refreshTabs(); if (root.windows.length) root.refreshNames() }
@@ -108,6 +136,13 @@ Item {
   property string callsReason: ""
   property string ringtone: ""
   readonly property int callWaveSlots: 48
+  property bool voiceRecordAvailable: true
+  property string voiceRecordReason: ""
+  property bool videoRecordAvailable: true
+  property string videoRecordReason: ""
+  property var videoRecordPresets: []
+  readonly property int chatInitWidth: Math.round(Style.space(root.telemetry ? 1080 : 740))
+  readonly property int chatInitHeight: Math.round(Style.space(root.telemetry ? 720 : 640))
 
   function applyCall(d) {
     if (!d || typeof d.id !== "string" || !Model.isConversationKey(d.conversation)) return
@@ -385,11 +420,27 @@ Item {
     if (typeof d.windowOpacity === "number") root.windowOpacity = Math.max(0, Math.min(100, d.windowOpacity))
     if ("telemetry" in d) root.telemetry = d.telemetry !== false
     if ("linkPreviews" in d) root.linkPreviews = d.linkPreviews === true
+    if ("saveRecordings" in d) root.saveRecordings = d.saveRecordings !== false
+    if ("muteScrubAudio" in d) root.muteScrubAudio = d.muteScrubAudio === true
+    if (typeof d.audioRecordingsDir === "string" && d.audioRecordingsDir.length > 0) root.audioRecordingsDir = d.audioRecordingsDir
+    else if (typeof d.recordingsDir === "string" && d.recordingsDir.length > 0) root.audioRecordingsDir = d.recordingsDir
+    if (typeof d.videoRecordingsDir === "string" && d.videoRecordingsDir.length > 0) root.videoRecordingsDir = d.videoRecordingsDir
+    else if (typeof d.recordingsDir === "string" && d.recordingsDir.length > 0) root.videoRecordingsDir = d.recordingsDir
     if (d.calls && typeof d.calls === "object") {
       root.callsAvailable = d.calls.available === true
       root.callsReason = Model.singleLine(d.calls.reason || "", 160)
       // After a shell restart the bridge still has the call: pick it up again.
       if (Array.isArray(d.calls.active) && d.calls.active.length > 0 && !Calls.isLive(root.activeCall)) root.applyCall(d.calls.active[0])
+    }
+    if (d.voiceRecord && typeof d.voiceRecord === "object") {
+      root.voiceRecordAvailable = d.voiceRecord.available !== false
+      root.voiceRecordReason = Model.singleLine(d.voiceRecord.reason || "", 160)
+    }
+    if (d.videoRecord && typeof d.videoRecord === "object") {
+      root.videoRecordAvailable = d.videoRecord.available !== false
+      root.videoRecordReason = Model.singleLine(d.videoRecord.reason || "", 160)
+      if (Array.isArray(d.videoRecord.presets) && d.videoRecord.presets.length > 0)
+        root.videoRecordPresets = d.videoRecord.presets
     }
     if (typeof d.ringtone === "string") root.ringtone = d.ringtone
     if ("updateCheck" in d) root.updateCheck = d.updateCheck !== false
@@ -416,6 +467,11 @@ Item {
     }
     if (name === "call") { root.applyCall(d); return }
     if (name === "callLevels") { root.applyCallLevels(d); return }
+    if (name === "voiceRecordLevel" || name === "voiceRecord" || name === "micMeterLevel") {
+      if (root.replyOpen) replyView.onEvent(name, d)
+      if (root.chatView) root.chatView.onEvent(name, d)
+      return
+    }
     // Conversation views (popup and the chat window) follow their own thread.
     if (root.replyOpen) replyView.onEvent(name, d)
     if (root.chatView) root.chatView.onEvent(name, d)
@@ -687,9 +743,9 @@ Item {
         id: dialog
         anchors.centerIn: parent
         anchors.verticalCenterOffset: Style.space(12) * (1 - replyWindow.reveal)
-        // Wide enough for the telemetry rail while it is on.
-        width: Math.min(parent.width - Style.space(48), Style.space(root.telemetry ? 940 : 680))
-        height: Math.min(parent.height - Style.space(48), Style.space(root.telemetry ? 760 : 640))
+        // Wide landscape proportions with full single-column vertical telemetry visible on open.
+        width: Math.min(parent.width - Style.space(48), Style.space(root.telemetry ? 1080 : 740))
+        height: Math.min(parent.height - Style.space(48), Style.space(root.telemetry ? 720 : 640))
         color: Util.alpha(Commons.Color.popups.background, root.surfaceAlpha(0.98))
         borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
         radius: Style.cornerRadius
@@ -711,6 +767,10 @@ Item {
           scrollSpeed: root.scrollSpeed
           telemetry: root.telemetry
           linkPreviews: root.linkPreviews
+          saveRecordings: root.saveRecordings
+          muteScrubAudio: root.muteScrubAudio
+          audioRecordingsDir: root.audioRecordingsDir
+          videoRecordingsDir: root.videoRecordingsDir
           active: root.replyOpen
           totalUnread: root.unread
           activeCall: root.activeCall
@@ -718,8 +778,17 @@ Item {
           callRx: root.callRx
           callsAvailable: root.callsAvailable
           callsReason: root.callsReason
+          voiceRecordAvailable: root.voiceRecordAvailable
+          voiceRecordReason: root.voiceRecordReason
+          videoRecordAvailable: root.videoRecordAvailable
+          videoRecordReason: root.videoRecordReason
+          videoRecordPresets: root.videoRecordPresets
           bridgeVersion: root.bridgeVersion
           onRequestTelemetry: function(on) { root.setTelemetry(on) }
+          onRequestSaveRecordings: function(on) { root.setSaveRecordings(on) }
+          onRequestMuteScrubAudio: function(on) { root.setMuteScrubAudio(on) }
+          onRequestAudioRecordingsDir: function(dir) { root.setAudioRecordingsDir(dir) }
+          onRequestVideoRecordingsDir: function(dir) { root.setVideoRecordingsDir(dir) }
           onRequestClose: root.closeReply()
           onRequestTerminal: root.openTerminal(root.replyKey)
           onRequestDetach: { var k = root.replyKey; root.closeReply(); root.openWindow(k, root.replyName) }
@@ -752,7 +821,7 @@ Item {
       if (root.activeTab) item.view.load(root.activeTab, root.tabNames[root.activeTab] || "")
       Qt.callLater(function() {
         if (!chatLoader.item) return
-        floatProc.run([root.cliPath, "float-window", "--", chatLoader.item.title])
+        floatProc.run([root.cliPath, "float-window", "--width", String(root.chatInitWidth), "--height", String(root.chatInitHeight), "--", chatLoader.item.title])
       })
       root.refreshNames()
     }
@@ -765,9 +834,9 @@ Item {
       property alias view: chatView
       title: "Signal · " + (chatView.conversationName || "chats")
       color: Util.alpha(Commons.Color.popups.background, root.surfaceAlpha(1.0))
-      // Sized once, when it opens: wide enough for the telemetry rail if that is on.
-      implicitWidth: Style.space(root.telemetry ? 940 : 680)
-      implicitHeight: Style.space(root.telemetry ? 760 : 640)
+      // Sized once, when it opens: wide and tall enough for all telemetry modules if telemetry is on.
+      implicitWidth: root.chatInitWidth
+      implicitHeight: root.chatInitHeight
       minimumSize: Qt.size(Style.space(380), Style.space(320))
       visible: false
       onVisibleChanged: {
@@ -789,14 +858,27 @@ Item {
         scrollSpeed: root.scrollSpeed
         telemetry: root.telemetry
         linkPreviews: root.linkPreviews
+        saveRecordings: root.saveRecordings
+        muteScrubAudio: root.muteScrubAudio
+        audioRecordingsDir: root.audioRecordingsDir
+        videoRecordingsDir: root.videoRecordingsDir
         totalUnread: root.unread
           activeCall: root.activeCall
           callTx: root.callTx
           callRx: root.callRx
           callsAvailable: root.callsAvailable
           callsReason: root.callsReason
+          voiceRecordAvailable: root.voiceRecordAvailable
+          voiceRecordReason: root.voiceRecordReason
+          videoRecordAvailable: root.videoRecordAvailable
+          videoRecordReason: root.videoRecordReason
+          videoRecordPresets: root.videoRecordPresets
         bridgeVersion: root.bridgeVersion
         onRequestTelemetry: function(on) { root.setTelemetry(on) }
+        onRequestSaveRecordings: function(on) { root.setSaveRecordings(on) }
+        onRequestMuteScrubAudio: function(on) { root.setMuteScrubAudio(on) }
+        onRequestAudioRecordingsDir: function(dir) { root.setAudioRecordingsDir(dir) }
+        onRequestVideoRecordingsDir: function(dir) { root.setVideoRecordingsDir(dir) }
         detached: true
         siblings: root.windowTabs
         // Focused, not merely open: see ConversationView.seen.

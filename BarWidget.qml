@@ -228,7 +228,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: column.field
-    contentWidth: panel.fittedContentWidth(Style.space(420))
+    contentWidth: panel.fittedContentWidth(Style.space(468))
     contentHeight: panel.fittedContentHeight(column.implicitHeight)
 
     PanelKeyCatcher {

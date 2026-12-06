@@ -202,8 +202,9 @@ class InvalidAttachment(ValueError):
     pass
 
 
-def safe_attachment_path(raw: object, *, allowed_roots: list[Path] | None = None) -> Path:
-    """Validate a file the user wants to send.
+def safe_attachment_path(raw: object, *, allowed_roots: list[Path] | None = None,
+                         max_bytes: int = MAX_ATTACHMENT_BYTES) -> Path:
+    """Validate a file the user wants to send or inspect locally.
 
     The path is resolved (symlinks followed) and must be a regular, readable
     file under one of ``allowed_roots`` (default: the user's home directory;
@@ -234,8 +235,9 @@ def safe_attachment_path(raw: object, *, allowed_roots: list[Path] | None = None
     size = path.stat().st_size
     if size == 0:
         raise InvalidAttachment("attachment is empty")
-    if size > MAX_ATTACHMENT_BYTES:
-        raise InvalidAttachment("attachment is larger than 100 MiB")
+    if size > max_bytes:
+        mb = max(1, max_bytes // (1024 * 1024))
+        raise InvalidAttachment(f"attachment is larger than {mb} MiB")
     return path
 
 

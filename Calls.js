@@ -135,6 +135,20 @@ function pushLevel(history, level, max) {
   return out.length > limit ? out.slice(out.length - limit) : out
 }
 
+// Rolling levels window at playback time `positionMs` for an audio message so
+// HudWaveform renders the exact same centered burst as a live voice call.
+function levelsAt(levels, frameMs, positionMs) {
+  if (!Array.isArray(levels) || levels.length === 0) return []
+  var step = Number(frameMs) > 0 ? Number(frameMs) : 50
+  var pos = Number(positionMs)
+  if (!isFinite(pos) || pos < 0) return []
+  var rawIdx = Math.floor(pos / step)
+  if (rawIdx > levels.length + 2) return []
+  var idx = Math.min(levels.length - 1, rawIdx)
+  var start = Math.max(0, idx - 15)
+  return levels.slice(start, idx + 1)
+}
+
 // The telemetry of a call as [label, value, tone] rows, most important first.
 // tone is "" | "accent" | "alarm".
 function readings(call, nowMs) {
@@ -176,6 +190,7 @@ if (typeof module !== "undefined") {
   module.exports = {
     clock: clock, isLive: isLive, isRingingIn: isRingingIn, endLabel: endLabel, stateLabel: stateLabel,
     historyLine: historyLine, durationMs: durationMs, share: share, burst: burst, waveform: waveform, pushLevel: pushLevel,
+    levelsAt: levelsAt,
     readings: readings, forConversation: forConversation, live: live
   }
 }

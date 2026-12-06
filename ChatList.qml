@@ -330,16 +330,16 @@ Column {
 
   PanelSeparator { width: parent.width; foreground: owner.fg }
 
-  // Footer: the keys worth knowing, as keycaps.
+  // Footer: the keys worth knowing, as keycaps on one clean row.
   Flow {
     width: parent.width
-    spacing: Style.space(10)
+    spacing: Style.space(8)
     Repeater {
       model: [{ key: "↑↓", does: "move" }, { key: "Enter", does: "open" }, { key: "Ctrl+Enter", does: "terminal" },
               { key: "Tab", does: owner.showContacts ? "chats" : "contacts" }, { key: "Esc", does: owner.query ? "clear" : "close" }]
       delegate: Row {
         required property var modelData
-        spacing: Style.space(5)
+        spacing: Style.space(4)
         KeyCap { label: modelData.key; foreground: owner.fg }
         Text {
           anchors.verticalCenter: parent.verticalCenter

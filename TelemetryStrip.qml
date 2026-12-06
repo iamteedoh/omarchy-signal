@@ -20,6 +20,7 @@ Flow {
 
   readonly property var stats: hud.stats
   readonly property bool online: hud.connected && hud.linked
+  readonly property bool compact: strip.width < Style.space(600)
 
   spacing: Style.space(6)
 
@@ -39,7 +40,7 @@ Flow {
   }
   HudChip {
     foreground: strip.hud.fg
-    visible: strip.hud.expiration > 0
+    visible: !strip.compact && strip.hud.expiration > 0
     label: "Disappear"
     value: Model.timerLabel(strip.hud.expiration)
   }
@@ -58,13 +59,13 @@ Flow {
   }
   HudChip {
     foreground: strip.hud.fg
-    visible: strip.stats.lastRx > 0 && !strip.hud.noteToSelf
+    visible: !strip.compact && strip.stats.lastRx > 0 && !strip.hud.noteToSelf
     label: "Last in"
     value: Telemetry.shortDuration(Math.max(0, strip.hud.now - strip.stats.lastRx))
   }
   HudChip {
     foreground: strip.hud.fg
-    visible: strip.stats.replyTheirs >= 0 && !strip.hud.noteToSelf
+    visible: !strip.compact && strip.stats.replyTheirs >= 0 && !strip.hud.noteToSelf
     label: "Answers in"
     value: "~" + Telemetry.shortDuration(strip.stats.replyTheirs)
   }

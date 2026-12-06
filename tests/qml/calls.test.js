@@ -80,3 +80,14 @@ test("finding the live call", () => {
   assert.equal(C.isRingingIn({ state: "ringing", outgoing: true }), false)
   assert.equal(C.isLive(null), false)
 })
+
+test("levelsAt slices audio playback levels cleanly at any timestamp", () => {
+  const levels = Array.from({ length: 30 }, (_, i) => Number(((i + 1) / 30).toFixed(2)))
+  assert.deepEqual(C.levelsAt([], 50, 100), [])
+  assert.deepEqual(C.levelsAt(levels, 50, -10), [])
+  assert.deepEqual(C.levelsAt(levels, 50, 0), [levels[0]])
+  assert.deepEqual(C.levelsAt(levels, 50, 120), levels.slice(0, 3))
+  assert.deepEqual(C.levelsAt(levels, 50, 1200), levels.slice(9, 25))
+  assert.deepEqual(C.levelsAt(levels, 50, 1520), levels.slice(14, 30))
+  assert.deepEqual(C.levelsAt(levels, 50, 99999), [])
+})

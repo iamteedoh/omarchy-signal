@@ -300,3 +300,30 @@ test("the thread delegate declares every field threadRows produces", () => {
   const [row] = M.threadRows([{ ts: 1, body: "x" }])
   for (const key of Object.keys(row)) assert.ok(declared.has(key), `delegate is missing required property ${key}`)
 })
+
+test("threadRows extracts audio and video attachments and sendParams carries voiceNote", () => {
+  const rows = M.threadRows([
+    { ts: 10, outgoing: true, attachments: [{ filename: "voice.m4a", contentType: "audio/aac", path: "/p/voice.m4a", size: 4096, voiceNote: true }] },
+    { ts: 20, attachments: [{ filename: "song.mp3", contentType: "audio/mpeg", path: "/p/song.mp3", size: 2097152 }] },
+    { ts: 30, attachments: [{ filename: "clip.mp4", contentType: "video/mp4", path: "/p/clip.mp4", width: 1280, height: 720, size: 5242880 }] },
+    { ts: 40, attachments: [{ filename: "bad.mp4", contentType: "video/mp4", path: "relative.mp4" }] }
+  ], 10)
+  assert.equal(rows[0].audio, "/p/voice.m4a")
+  assert.equal(rows[0].audioName, "Voice message")
+  assert.equal(rows[0].audioVoiceNote, true)
+  assert.equal(rows[0].audioSize, 4096)
+  assert.equal(rows[1].audio, "/p/song.mp3")
+  assert.equal(rows[1].audioName, "song.mp3")
+  assert.equal(rows[1].audioVoiceNote, false)
+  assert.equal(rows[2].video, "/p/clip.mp4")
+  assert.equal(rows[2].videoName, "clip.mp4")
+  assert.deepEqual([rows[2].videoW, rows[2].videoH, rows[2].videoSize], [1280, 720, 5242880])
+  assert.equal(rows[3].video, "")
+  assert.equal(M.sizeLabel(500), "500 B")
+  assert.equal(M.sizeLabel(4096), "4 KB")
+  assert.equal(M.sizeLabel(2097152), "2.0 MB")
+  const sp = M.sendParams("number:+15550002222", "", ["/p/voice.m4a"], null, true)
+  assert.equal(sp.voiceNote, true)
+  const sp2 = M.sendParams("number:+15550002222", "", ["/p/a.m4a", "/p/b.m4a"], null, true)
+  assert.equal(sp2.voiceNote, undefined)
+})

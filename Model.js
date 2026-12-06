@@ -158,14 +158,15 @@ function parseBridgeLine(line) {
   return null
 }
 
-// Parameters for "send": a reply with an optional quote and attachments.
+// Parameters for "send": a reply with an optional quote, attachments, and voiceNote flag.
 // Attachments must be absolute paths; the bridge checks them again.
-function sendParams(conversationKey, text, attachments, quote) {
+function sendParams(conversationKey, text, attachments, quote, voiceNote) {
   if (!isConversationKey(conversationKey)) return null
   var body = cleanText(text, 60000)
   var files = Array.isArray(attachments) ? attachments.filter(function(a) { return typeof a === "string" && a.charAt(0) === "/" && a.length < 4096 }).slice(0, 8) : []
   if (!body.trim() && files.length === 0) return null
   var p = { conversation: conversationKey, text: body, attachments: files }
+  if (voiceNote === true && files.length === 1) p.voiceNote = true
   if (quote && typeof quote.ts === "number" && quote.ts > 0 && isConversationKey(quote.author)) {
     p.quoteTs = quote.ts
     p.quoteAuthor = quote.author
@@ -338,6 +339,29 @@ function previewOf(m) {
            previewHost: singleLine(host.toLowerCase(), 120), previewImage: img }
 }
 
+function isAudioAttachment(a) {
+  if (!a || typeof a.path !== "string" || a.path.charAt(0) !== "/") return false
+  if (a.voiceNote === true) return true
+  var ct = String(a.contentType || "").toLowerCase()
+  if (/^audio\//.test(ct)) return true
+  return ct === "application/octet-stream" && /\.(aac|m4a|mp3|ogg|oga|opus|wav|flac|amr)$/i.test(String(a.filename || a.path))
+}
+
+function isVideoAttachment(a) {
+  if (!a || typeof a.path !== "string" || a.path.charAt(0) !== "/") return false
+  var ct = String(a.contentType || "").toLowerCase()
+  if (/^video\//.test(ct)) return true
+  return ct === "application/octet-stream" && /\.(mp4|m4v|mov|webm|mkv|ogv)$/i.test(String(a.filename || a.path))
+}
+
+function sizeLabel(bytes) {
+  var n = Number(bytes) || 0
+  if (n <= 0) return ""
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB"
+  if (n >= 1024) return Math.round(n / 1024) + " KB"
+  return n + " B"
+}
+
 // Rows for the message list of a conversation window, oldest first. Every
 // field is a string, number or boolean: the rows go into a ListModel.
 function threadRows(rows, limit) {
@@ -348,12 +372,26 @@ function threadRows(rows, limit) {
     var atts = Array.isArray(m.attachments) ? m.attachments : []
     if (m.deleted) { body = "This message was deleted"; atts = [] }
     var image = "", imageW = 0, imageH = 0
+    var audio = "", audioName = "", audioVoiceNote = false, audioSize = 0
+    var video = "", videoName = "", videoW = 0, videoH = 0, videoSize = 0
     for (var i = 0; i < atts.length; i++) {
-      if (atts[i] && typeof atts[i].path === "string" && atts[i].path.charAt(0) === "/" && /^image\//.test(atts[i].contentType || "")) {
-        image = atts[i].path
-        imageW = Number(atts[i].width) || 0
-        imageH = Number(atts[i].height) || 0
-        break
+      var a = atts[i]
+      if (!a || typeof a.path !== "string" || a.path.charAt(0) !== "/") continue
+      if (!image && /^image\//.test(a.contentType || "")) {
+        image = a.path
+        imageW = Number(a.width) || 0
+        imageH = Number(a.height) || 0
+      } else if (!audio && isAudioAttachment(a)) {
+        audio = a.path
+        audioVoiceNote = a.voiceNote === true
+        audioName = audioVoiceNote ? "Voice message" : singleLine(a.filename || "Audio message", 80)
+        audioSize = Number(a.size) || 0
+      } else if (!video && isVideoAttachment(a)) {
+        video = a.path
+        videoName = singleLine(a.filename || "Video", 80)
+        videoW = Number(a.width) || 0
+        videoH = Number(a.height) || 0
+        videoSize = Number(a.size) || 0
       }
     }
     var filesText = atts.map(function(a) { return singleLine((a && a.filename) || "attachment", 80) }).join(", ")
@@ -378,6 +416,15 @@ function threadRows(rows, limit) {
       image: image,
       imageW: imageW,
       imageH: imageH,
+      audio: audio,
+      audioName: audioName,
+      audioVoiceNote: audioVoiceNote,
+      audioSize: audioSize,
+      video: video,
+      videoName: videoName,
+      videoW: videoW,
+      videoH: videoH,
+      videoSize: videoSize,
       status: singleLine(m.status || "", 20),
       tick: tickText(m.status),
       expiresIn: timerLabel(m.expiresIn),
@@ -501,6 +548,9 @@ if (typeof module !== "undefined") {
     TIMERS: TIMERS,
     timerLabel: timerLabel,
     timerOf: timerOf,
+    isAudioAttachment: isAudioAttachment,
+    isVideoAttachment: isVideoAttachment,
+    sizeLabel: sizeLabel,
     threadRows: threadRows,
     previewOf: previewOf,
     findUrls: findUrls,
