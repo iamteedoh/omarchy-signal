@@ -322,21 +322,32 @@ class IsolatedWorkerTests(unittest.IsolatedAsyncioTestCase):
             job_dir = Path(tmp) / "job"
             job_dir.mkdir()
             pid_file = job_dir / "worker.pid"
-            # Simulate a worker stuck forever in blocking DNS or a stalled read.
+            child_pid_file = job_dir / "child.pid"
+            # Spawn a descendant holding stdout open while the leader exits, verifying
+            # the entire process group is SIGKILLed at the deadline.
             script = (
-                f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
-                "time.sleep(60)"
+                "import os, subprocess, sys, time; "
+                f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+                "p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(60)']); "
+                f"open({str(child_pid_file)!r}, 'w').write(str(p.pid))"
             )
             res = await linkpreview.fetch_isolated(
-                "https://slow.example/", job_dir, budget=0.2, timeout=0.25,
+                "https://slow.example/", job_dir, budget=0.2, timeout=0.35,
                 cmd=[sys.executable, "-B", "-c", script],
             )
             self.assertIsNone(res)
-            self.assertTrue(pid_file.is_file())
-            pid = int(pid_file.read_text().strip())
-            # Give the OS a moment if needed; fetch_isolated already waited on the process.
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
+            self.assertTrue(child_pid_file.is_file())
+            for f in (pid_file, child_pid_file):
+                pid = int(f.read_text().strip())
+                dead = False
+                for _ in range(50):
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        dead = True
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(dead, f"process {pid} ({f.name}) still alive after deadline")
 
     async def test_worker_overflow_is_killed_and_bad_paths_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -491,6 +502,30 @@ class BridgePreviewTests(unittest.IsolatedAsyncioTestCase):
             # 6. clearHistory removes all remaining preview images.
             await c.request("clearHistory")
             self.assertFalse(p5.exists())
+
+            # 7. A preview file reused as a regular attachment is preserved when the preview message is deleted.
+            ts7, p7 = await send_with_preview("number:+15550002222", "https://example.com/7")
+            with mock.patch("omarchy_signal.bridge.safe_attachment_path", return_value=p7):
+                await c.request("send", conversation="number:+15550002222", text="re-sending", attachments=[str(p7)])
+            await c.request("deleteLocal", conversation="number:+15550002222", ts=ts7)
+            self.assertTrue(p7.is_file())
+
+            # 8. Staging failure falls back to sending without a preview.
+            with mock.patch("omarchy_signal.bridge.tempfile.mkdtemp", side_effect=OSError("no space")):
+                res8 = await c.request("send", conversation="number:+15550002222", text="https://example.com/8")
+            self.assertEqual(res8["status"], "sent")
+
+            # 9. _sweep_outgoing_previews skips in-flight active job dirs.
+            active_job = h.paths.attachments_dir / "outgoing-previews" / "job-active"
+            active_job.mkdir(parents=True, exist_ok=True)
+            h.bridge._active_preview_jobs.add(active_job)
+            try:
+                h.bridge._sweep_outgoing_previews()
+                self.assertTrue(active_job.is_dir())
+            finally:
+                h.bridge._active_preview_jobs.discard(active_job)
+                h.bridge._sweep_outgoing_previews()
+            self.assertFalse(active_job.exists())
             await c.close()
 
     async def test_slow_site_does_not_hold_the_message(self):

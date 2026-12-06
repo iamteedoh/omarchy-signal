@@ -598,18 +598,25 @@ class Store:
         self.db.execute("UPDATE conversations SET unread = 0, last_preview = ''")
 
     def referenced_preview_paths(self) -> set[str]:
-        """Local preview image paths currently referenced by stored messages."""
+        """Local file paths currently referenced by stored message previews or attachments."""
         paths: set[str] = set()
-        for row in self.db.execute("SELECT previews FROM messages WHERE previews != '[]' AND previews != ''"):
-            try:
-                raw = json.loads(row["previews"])
-            except ValueError:
-                continue
-            if not isinstance(raw, list):
-                continue
-            for item in raw:
-                if isinstance(item, dict) and isinstance(item.get("image"), dict):
-                    p = item["image"].get("path")
-                    if isinstance(p, str) and p:
-                        paths.add(p)
+        for row in self.db.execute(
+            "SELECT previews, attachments FROM messages "
+            "WHERE (previews != '[]' AND previews != '') OR (attachments != '[]' AND attachments != '')"
+        ):
+            for col in ("previews", "attachments"):
+                try:
+                    raw = json.loads(row[col])
+                except ValueError:
+                    continue
+                if not isinstance(raw, list):
+                    continue
+                for item in raw:
+                    if not isinstance(item, dict):
+                        continue
+                    target = item.get("image") if col == "previews" else item
+                    if isinstance(target, dict):
+                        p = target.get("path")
+                        if isinstance(p, str) and p:
+                            paths.add(p)
         return paths

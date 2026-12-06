@@ -241,6 +241,7 @@ class Bridge:
         self.calls = CallManager(self)
         self.supervisor.on_exit = self.calls.on_stopped
         self._preview_slots = asyncio.Semaphore(2)
+        self._active_preview_jobs: set[Path] = set()
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -397,6 +398,7 @@ class Bridge:
 
     def _sweep_outgoing_previews(self) -> None:
         """Drop stale temp dirs and files left by a timed-out or crashed preview fetch."""
+        active = {p.resolve() for p in self._active_preview_jobs if p.exists()}
         for root in (self.paths.attachments_dir / "outgoing-previews", self.paths.run_dir / "outgoing-previews"):
             if not root.is_dir():
                 continue
@@ -404,6 +406,8 @@ class Bridge:
                 if item.is_symlink():
                     continue
                 if item.name.startswith("job-") and item.is_dir():
+                    if item.resolve() in active:
+                        continue
                     shutil.rmtree(item, ignore_errors=True)
                 elif item.name.startswith("preview-") and item.is_file():
                     with contextlib.suppress(OSError):
@@ -850,12 +854,21 @@ class Bridge:
         preview_job_dir: Path | None = None
         if not paths and self.cfg.link_previews and linkpreview.first_link(text):
             # When history is disabled, stage the transient upload file on run_dir
-            # (tmpfs) so it never touches persistent disk and disappears right after send.
+            # (normally tmpfs) and delete it right after send. Any staging failure
+            # falls back to sending without a preview.
             stage_root = (self.paths.attachments_dir if self.cfg.history_enabled else self.paths.run_dir) / "outgoing-previews"
-            stage_root.mkdir(parents=True, exist_ok=True)
-            os.chmod(stage_root, 0o700)
-            preview_job_dir = Path(tempfile.mkdtemp(prefix="job-", dir=stage_root))
-            os.chmod(preview_job_dir, 0o700)
+            try:
+                stage_root.mkdir(parents=True, exist_ok=True)
+                os.chmod(stage_root, 0o700)
+                preview_job_dir = Path(tempfile.mkdtemp(prefix="job-", dir=stage_root))
+                os.chmod(preview_job_dir, 0o700)
+                self._active_preview_jobs.add(preview_job_dir)
+            except OSError:
+                log.info("cannot stage link preview; sending without one")
+                if preview_job_dir is not None:
+                    self._active_preview_jobs.discard(preview_job_dir)
+                    shutil.rmtree(preview_job_dir, ignore_errors=True)
+                    preview_job_dir = None
         try:
             if preview_job_dir is not None:
                 preview = await self._link_preview(text, preview_job_dir)
@@ -898,6 +911,7 @@ class Bridge:
                 with contextlib.suppress(OSError):
                     os.unlink(preview.image_path)
             if preview_job_dir is not None:
+                self._active_preview_jobs.discard(preview_job_dir)
                 shutil.rmtree(preview_job_dir, ignore_errors=True)
         conv = self.store.conversation(rec.key)
         self.store.add_outgoing(rec, ts, f"number:{account}", text, atts, status=status,

@@ -498,6 +498,7 @@ class App:
                 if m.get("ts") == data.get("ts"):
                     m["body"] = clean_text(data.get("text", ""))
                     m["edited"] = True
+                    m["previews"] = []
         elif name == "conversation":
             for c in self.conversations:
                 if c["key"] == data.get("conversation"):

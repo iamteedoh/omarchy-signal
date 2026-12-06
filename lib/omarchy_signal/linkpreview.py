@@ -320,6 +320,7 @@ async def fetch_isolated(url: str, image_dir: Path, *, budget: float = BUDGET_S,
     )
     assert proc.stdout is not None
     out = bytearray()
+    finished = False
     try:
         while True:
             left = deadline - time.monotonic()
@@ -335,6 +336,7 @@ async def fetch_isolated(url: str, image_dir: Path, *, budget: float = BUDGET_S,
         if left <= 0:
             return None
         rc = await asyncio.wait_for(proc.wait(), timeout=left)
+        finished = True
         if rc != 0 or not out.strip():
             return None
         data = json.loads(out.decode("utf-8", "replace"))
@@ -367,15 +369,14 @@ async def fetch_isolated(url: str, image_dir: Path, *, budget: float = BUDGET_S,
     except (asyncio.TimeoutError, ValueError, OSError):
         return None
     finally:
-        if proc.returncode is None:
+        if not finished:
             with contextlib.suppress(ProcessLookupError, OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
+        if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.kill()
-            try:
+            with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError, OSError):
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except BaseException:
-                pass
 
 
 def _worker_main(argv: list[str]) -> int:

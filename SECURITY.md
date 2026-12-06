@@ -109,10 +109,12 @@ picture gets whatever the page left), 512 KiB of HTML read at most and 2 MiB
 for a picture whose bytes must be PNG, JPEG, GIF or WebP. Titles and
 descriptions go through `clean_text`. Any failure sends the message without a
 card. When `history_enabled` is off, the transient upload picture is staged in
-the private runtime directory (`tmpfs`) and removed right after send with no
-copy kept on disk; when history is on, outgoing preview copies are removed when
-their message is deleted, edited, pruned, expired or cleared. Cards other
-people send are only shown, never fetched.
+the private runtime directory (normally `tmpfs` under `$XDG_RUNTIME_DIR` or
+`/run/user/<uid>`, falling back to `~/.local/state/omarchy-signal/run` only
+when no runtime directory exists) and removed right after send with no copy
+kept in `attachments_dir`; when history is on, outgoing preview copies are
+removed when their message is deleted, edited, pruned, expired or cleared.
+Cards other people send are only shown, never fetched.
 
 ### Images (remote sender → image decoder)
 
