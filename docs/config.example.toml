@@ -24,6 +24,11 @@ link_previews = false   # Like Signal's Generate link previews: a link you send 
 download_attachments = true   # Fetch attachments as messages arrive (restart)
 attachment_thumbnails = true   # Picture tiles in the attachment picker; off shows a plain file list
 save_dir = "~/Downloads"   # Folder used by the attachment menu's save action
+save_recordings = true   # Save recorded voice and video clips locally once recording stops (trimmed clips save as new files)
+recordings_per_contact_folder = true   # Create a subfolder named after the person you are messaging inside your default audio and video save folders
+mute_scrub_audio = false   # Silence audio playback while dragging trim handles on voice and video previews
+audio_recordings_dir = "~/Signal Recordings"   # Default folder for saved audio recordings
+video_recordings_dir = "~/Signal Recordings"   # Default folder for saved video recordings
 emoji_autoconvert = true   # As you type (after the space) and on send; off sends them exactly as written
 message_layout = "left"   # left: everything left-aligned · bubbles: yours on the right
 # ── Appearance ──
