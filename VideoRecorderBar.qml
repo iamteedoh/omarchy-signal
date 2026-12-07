@@ -66,6 +66,7 @@ Item {
   property bool sendOnStop: false
   property bool limitReached: false
   property string localError: ""
+  property bool useFallbackVideoCodec: false // switched on automatically if H264 (e.g. VA-API) fails to encode
   property real pendingFrameMs: -1
 
   signal requestClose()
@@ -437,12 +438,33 @@ Item {
             anchors.fill: parent
             property real durationMs: 0
             property bool aborting: false
+            property bool retryingFallback: false
+            property string lastPath: ""
+            property var lastPreset: null
+
+            Timer {
+              id: fallbackRetryTimer
+              interval: 80
+              repeat: false
+              onTriggered: {
+                if (cap.retryingFallback && cap.lastPath.length > 0 && cap.lastPreset) {
+                  cap.retryingFallback = false
+                  cap.startRecording(cap.lastPath, cap.lastPreset)
+                }
+              }
+            }
 
             function startRecording(path, preset) {
+              fallbackRetryTimer.stop()
               aborting = false
+              retryingFallback = false
               durationMs = 0
+              lastPath = path
+              lastPreset = preset
               rec.mediaFormat.fileFormat = MediaFormat.MPEG4
-              rec.mediaFormat.videoCodec = MediaFormat.VideoCodec.H264
+              rec.mediaFormat.videoCodec = bar.useFallbackVideoCodec
+                ? MediaFormat.VideoCodec.MPEG4
+                : MediaFormat.VideoCodec.H264
               rec.mediaFormat.audioCodec = MediaFormat.AudioCodec.AAC
               rec.videoResolution = Qt.size(preset.width || 1280, preset.height || 720)
               rec.videoBitRate = preset.videoBps || 4500000
@@ -453,7 +475,12 @@ Item {
             function pauseRecording() { rec.pause() }
             function resumeRecording() { rec.record() }
             function stopRecording() { rec.stop() }
-            function abortRecording() { aborting = true; rec.stop() }
+            function abortRecording() {
+              fallbackRetryTimer.stop()
+              retryingFallback = false
+              aborting = true
+              rec.stop()
+            }
 
             CaptureSession {
               camera: Camera {
@@ -468,14 +495,14 @@ Item {
               videoOutput: liveView
               recorder: MediaRecorder {
                 id: rec
-                onDurationChanged: {
+                onDurationChanged: function(duration) {
                   cap.durationMs = Number(duration) || 0
                   if (bar.mode === "recording" && cap.durationMs >= bar.hardMaxDurationMs) {
                     bar.limitReached = true
                     rec.stop()
                   }
                 }
-                onRecorderStateChanged: {
+                onRecorderStateChanged: function(recorderState) {
                   if (recorderState === MediaRecorder.RecordingState) {
                     bar.mode = "recording"
                     bar.requestMicMeter(true)
@@ -484,6 +511,11 @@ Item {
                     bar.requestMicMeter(false)
                   } else if (recorderState === MediaRecorder.StoppedState) {
                     bar.requestMicMeter(false)
+                    if (cap.retryingFallback) {
+                      cap.aborting = false
+                      fallbackRetryTimer.restart()
+                      return
+                    }
                     if (cap.aborting) { cap.aborting = false; return }
                     if (bar.mode === "recording" || bar.mode === "paused") {
                       var outUrl = String(actualLocation || outputLocation || "")
@@ -506,6 +538,21 @@ Item {
                   }
                 }
                 onErrorOccurred: function(err, errStr) {
+                  // Some VA-API drivers (e.g. Intel Kaby Lake iHD with Qt6's yuv420p
+                  // surface choice) open h264_vaapi and then fail on frame 1 with
+                  // "Input/output error". Retry once with software MPEG4; the bridge
+                  // always transcodes final clips to Signal-compatible H.264 + AAC.
+                  if (!bar.useFallbackVideoCodec && !cap.aborting && cap.durationMs < 250 && cap.lastPath.length > 0 && cap.lastPreset) {
+                    bar.useFallbackVideoCodec = true
+                    cap.aborting = true
+                    cap.retryingFallback = true
+                    bar.localError = ""
+                    if (rec.recorderState === MediaRecorder.StoppedState) {
+                      cap.aborting = false
+                      fallbackRetryTimer.restart()
+                    }
+                    return
+                  }
                   bar.requestMicMeter(false)
                   bar.localError = Model.singleLine(errStr || "video recorder error", 100)
                   bar.mode = "ready"
