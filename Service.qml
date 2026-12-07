@@ -768,6 +768,7 @@ Item {
           bridge: link
           connected: root.connected
           linked: root.linked
+          accountsKnown: root.accountsKnown
           account: root.account
           emojiAutoconvert: root.emojiAutoconvert
           thumbnails: root.attachmentThumbnails
@@ -861,6 +862,7 @@ Item {
         bridge: link
         connected: root.connected
         linked: root.linked
+        accountsKnown: root.accountsKnown
         account: root.account
         emojiAutoconvert: root.emojiAutoconvert
         thumbnails: root.attachmentThumbnails

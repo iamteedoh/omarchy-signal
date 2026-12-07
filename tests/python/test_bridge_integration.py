@@ -628,6 +628,71 @@ class LinkedStateTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(task, 10)
             h.tmp.cleanup()
 
+    async def test_recovers_when_signal_cli_drops_disk_account_at_boot(self):
+        # When signal-cli starts at boot before Wi-Fi connects, its startup
+        # checkAccountState() fails and drops the account from MultiAccountManager,
+        # so listAccounts returns [] even though data/accounts.json has an account.
+        # The bridge must not claim "unlinked" and must restart signal-cli with
+        # backoff until the account loads.
+        h = BridgeHarness()
+        starts_file = Path(h.tmp.name) / "starts.log"
+        data_dir = h.paths.signal_cli_data / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "accounts.json").write_text(json.dumps({
+            "version": 2,
+            "accounts": [{"path": "848792", "number": "+15550001111"}],
+        }), encoding="utf-8")
+        h.bridge.account_retry_backoff = (0.05, 0.05)
+        os.environ["FAKE_SIGNAL_STARTS_FILE"] = str(starts_file)
+        os.environ["FAKE_SIGNAL_EMPTY_STARTS"] = "2"
+        task = asyncio.create_task(h.bridge.run())
+        try:
+            seen = []
+            for _ in range(400):
+                st = h.bridge.status()
+                seen.append((bool(st["connected"]), bool(st["accountsKnown"]), bool(st["linked"])))
+                if st["linked"] and h.bridge.store.contacts():
+                    break
+                await asyncio.sleep(0.02)
+            st = h.bridge.status()
+            self.assertTrue(st["linked"], f"bridge never recovered on-disk account: {st}")
+            self.assertTrue(st["accountsKnown"])
+            self.assertEqual(st["error"], "")
+            self.assertGreaterEqual(h.bridge.supervisor.generation, 3)
+            self.assertTrue(h.bridge.store.contacts())
+            for connected, known, linked in seen:
+                self.assertFalse(known and not linked, f"falsely claimed unlinked while offline: {seen}")
+        finally:
+            os.environ.pop("FAKE_SIGNAL_STARTS_FILE", None)
+            os.environ.pop("FAKE_SIGNAL_EMPTY_STARTS", None)
+            h.bridge._shutdown.set()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(task, 10)
+            h.tmp.cleanup()
+
+    async def test_truly_unlinked_without_disk_accounts_does_not_restart(self):
+        h = BridgeHarness(unlinked=True)
+        h.bridge.account_retry_backoff = (0.05,)
+        task = asyncio.create_task(h.bridge.run())
+        try:
+            for _ in range(200):
+                st = h.bridge.status()
+                if st["accountsKnown"]:
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.2)
+            st = h.bridge.status()
+            self.assertTrue(st["connected"])
+            self.assertTrue(st["accountsKnown"])
+            self.assertFalse(st["linked"])
+            self.assertEqual(h.bridge.supervisor.generation, 1)
+        finally:
+            os.environ.pop("FAKE_SIGNAL_UNLINKED", None)
+            h.bridge._shutdown.set()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(task, 10)
+            h.tmp.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

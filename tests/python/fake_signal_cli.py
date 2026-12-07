@@ -18,6 +18,16 @@ import time
 ACCOUNT = os.environ.get("FAKE_SIGNAL_ACCOUNT", "+15550001111")
 EVENTS_FILE = os.environ.get("FAKE_SIGNAL_EVENTS", "")
 SENT_LOG = os.environ.get("FAKE_SIGNAL_SENT_LOG", "")
+STARTS_FILE = os.environ.get("FAKE_SIGNAL_STARTS_FILE", "")
+EMPTY_STARTS = int(os.environ.get("FAKE_SIGNAL_EMPTY_STARTS", "0") or "0")
+
+START_INDEX = 0
+if STARTS_FILE:
+    with open(STARTS_FILE, "a+", encoding="utf-8") as _fh:
+        _fh.write("1\n")
+        _fh.flush()
+        _fh.seek(0)
+        START_INDEX = len(_fh.read().splitlines())
 
 out_lock = threading.Lock()
 
@@ -67,7 +77,8 @@ def handle(req):
     if method == "version":
         return {"jsonrpc": "2.0", "result": {"version": "0.14.6-fake"}, "id": rid}
     if method == "listAccounts":
-        accounts = [] if os.environ.get("FAKE_SIGNAL_UNLINKED") else [{"number": ACCOUNT, "uuid": "11111111-2222-3333-4444-555555555555"}]
+        unlinked = bool(os.environ.get("FAKE_SIGNAL_UNLINKED")) or (EMPTY_STARTS > 0 and START_INDEX <= EMPTY_STARTS)
+        accounts = [] if unlinked else [{"number": ACCOUNT, "uuid": "11111111-2222-3333-4444-555555555555"}]
         return {"jsonrpc": "2.0", "result": accounts, "id": rid}
     if method in ("remoteDelete", "updateContact", "updateGroup", "block", "unblock", "sendMessageRequestResponse", "trust", "quitGroup"):
         if params.get("account") != ACCOUNT:

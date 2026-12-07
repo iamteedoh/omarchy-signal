@@ -52,6 +52,7 @@ Item {
   property string conversationName: ""
   property bool connected: false
   property bool linked: false
+  property bool accountsKnown: true
   property bool detached: false          // true inside the chat window
   property string account: ""            // our own number, for reacting to our own messages
   property bool emojiAutoconvert: true   // :smile: / :D become emoji after the space (setting)
@@ -74,7 +75,8 @@ Item {
   readonly property color hairline: Util.alpha(Commons.Color.popups.text, 0.12)
   readonly property bool isGroup: view.conversationKey.indexOf("group:") === 0
   readonly property bool noteToSelf: view.account !== "" && view.conversationKey === "number:" + view.account
-  readonly property bool alarm: !view.connected || !view.linked     // the link is down: what marks it turns red
+  readonly property bool connecting: view.connected && !view.linked && !view.accountsKnown
+  readonly property bool alarm: !view.connected || (!view.linked && view.accountsKnown)     // the link is down: what marks it turns red
 
   // Qt Quick moves a Flickable by the raw trackpad pixel delta, which on a
   // Wayland touchpad is a few pixels per event; terminals and GTK apps scale
@@ -1821,7 +1823,7 @@ Item {
           HudLabel {
             objectName: "channelState"
             Layout.fillWidth: true
-            text: !view.connected ? "Bridge offline" : !view.linked ? "No account linked"
+            text: !view.connected ? "Bridge offline" : view.connecting ? "Connecting to Signal…" : !view.linked ? "No account linked"
                   : view.typingName.length > 0 ? (view.isGroup ? view.typingName + " is typing…" : "typing…")
                   : view.expiration > 0 ? "Secure channel · End-to-end encrypted · messages disappear after " + Model.timerLabel(view.expiration)
                   : "Secure channel · End-to-end encrypted"
@@ -3311,6 +3313,8 @@ Item {
                          : view.voiceRecorderOpen ? "Close voice recorder (Esc)"
                          : view.callLive ? "Voice recording unavailable during a call"
                          : !view.voiceRecordAvailable ? ("Voice recording unavailable: " + (view.voiceRecordReason || "no audio"))
+                         : view.connecting ? "Connecting to Signal…"
+                         : !view.linked ? "No account linked"
                          : "Record a voice message (Ctrl+Shift+V)"
             onClicked: view.openVoiceRecorder()
           }
@@ -3326,6 +3330,8 @@ Item {
             tooltipText: view.videoRecorderOpen ? "Close video recorder (Esc)"
                          : view.callLive ? "Video recording unavailable during a call"
                          : !view.videoRecordAvailable ? ("Video recording unavailable: " + (view.videoRecordReason || "ffmpeg required"))
+                         : view.connecting ? "Connecting to Signal…"
+                         : !view.linked ? "No account linked"
                          : "Record a video message (Ctrl+Shift+R)"
             onClicked: view.openVideoRecorder()
           }
@@ -3357,7 +3363,7 @@ Item {
               property bool converting: false
               wrapMode: TextEdit.Wrap
               textFormat: TextEdit.PlainText
-              placeholderText: view.linked ? "Message" : "No account linked: omarchy-signal link"
+              placeholderText: view.linked ? "Message" : view.connecting ? "Connecting to Signal…" : "No account linked: omarchy-signal link"
               enabled: !view.sending && view.linked
               background: null
               font.family: Style.font.family

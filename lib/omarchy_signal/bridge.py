@@ -53,6 +53,7 @@ CONTACT_REFRESH_S = 600
 EXPIRE_IDLE_S = 5          # longest a disappearing message outlives its timer in the database (queries hide it at once)
 EXPIRE_MIN_S = 0.5
 RESTART_BACKOFF = (1, 2, 5, 10, 30, 60)
+ACCOUNT_RETRY_BACKOFF = (2, 4, 8, 15, 30, 60)
 
 
 
@@ -83,6 +84,7 @@ class SignalCliSupervisor:
         self.proc: asyncio.subprocess.Process | None = None
         self.rpc: JsonRpcClient | None = None
         self._stop = False
+        self._immediate_restart = False
         self._restarts = 0
         self.ready = asyncio.Event()
         self.last_error = ""
@@ -132,6 +134,10 @@ class SignalCliSupervisor:
                 log.exception("signal-cli supervisor error")
             if self._stop:
                 break
+            if self._immediate_restart:
+                self._immediate_restart = False
+                log.info("restarting signal-cli")
+                continue
             delay = RESTART_BACKOFF[min(self._restarts, len(RESTART_BACKOFF) - 1)]
             self._restarts += 1
             log.warning("signal-cli exited; restarting in %ss", delay)
@@ -204,7 +210,12 @@ class SignalCliSupervisor:
             else:
                 log.debug("signal-cli %s took %.2fs", method, took)
 
-    async def restart(self) -> None:
+    def reset_backoff(self) -> None:
+        self._restarts = 0
+
+    async def restart(self, *, immediate: bool = False) -> None:
+        if immediate:
+            self._immediate_restart = True
         if self.proc and self.proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 self.proc.terminate()
@@ -231,6 +242,8 @@ class Bridge:
         # reads the gap as an unlinked computer offers to link one that is linked.
         self._accounts_known = False
         self.accounts: list[str] = []
+        self.account_retry_backoff: tuple[float, ...] = ACCOUNT_RETRY_BACKOFF
+        self._account_retries = 0
         self.subscribers: set[asyncio.StreamWriter] = set()
         self.server: asyncio.AbstractServer | None = None
         self._shutdown = asyncio.Event()
@@ -314,17 +327,35 @@ class Bridge:
 
     async def _bootstrap_loop(self) -> None:
         """After every signal-cli (re)start: discover accounts, refresh contacts."""
-        while True:
+        while not self._shutdown.is_set():
             await self.supervisor.ready.wait()
             generation = self.supervisor.generation
+            retry_accounts = False
             try:
-                await self._discover_accounts()
+                retry_accounts = await self._discover_accounts()
                 await self.calls.on_ready(self.supervisor.version)
                 if self.account:
                     await self.refresh_directory()
-                    await self._broadcast("status", self.status())
+                await self._broadcast("status", self.status())
             except (RpcError, RpcClosed) as exc:
                 log.warning("bootstrap: %s", exc)
+            if retry_accounts:
+                delay = self.account_retry_backoff[min(self._account_retries, len(self.account_retry_backoff) - 1)]
+                self._account_retries += 1
+                log.info("retrying Signal account load in %.1fs", delay)
+                deadline = time.monotonic() + delay
+                while (time.monotonic() < deadline and not self._shutdown.is_set()
+                       and self.supervisor.ready.is_set() and self.supervisor.generation == generation):
+                    await asyncio.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+                if (not self._shutdown.is_set() and self.supervisor.ready.is_set()
+                        and self.supervisor.generation == generation
+                        and not (self._link_task and not self._link_task.done())):
+                    await self.supervisor.restart(immediate=True)
+                    while (not self._shutdown.is_set() and self.supervisor.ready.is_set()
+                           and self.supervisor.generation == generation):
+                        await asyncio.sleep(0.05)
+                await self._broadcast("status", self.status())
+                continue
             # Wait for a restart or the periodic refresh. The generation is
             # compared as well as the flag: signal-cli can exit and be back
             # within one sleep, and that start needs its accounts and its call
@@ -442,7 +473,34 @@ class Bridge:
                 with contextlib.suppress(OSError):
                     real.unlink()
 
-    async def _discover_accounts(self) -> None:
+    def _disk_accounts(self) -> list[str]:
+        """Accounts recorded on disk in signal-cli's ``data/accounts.json``.
+
+        When signal-cli starts at boot before the network is up, its startup
+        ``checkAccountState()`` fails and ``MultiAccountManager`` drops the
+        account from memory for the lifetime of that process, so
+        ``listAccounts`` answers ``[]`` even though the account is linked.
+        """
+        path = self.paths.signal_cli_data / "data" / "accounts.json"
+        try:
+            raw = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            return []
+        items = raw.get("accounts") if isinstance(raw, dict) else None
+        if not isinstance(items, list):
+            return []
+        found: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            for key in ("number", "path", "uuid"):
+                val = item.get(key)
+                if isinstance(val, str) and val:
+                    found.append(val)
+                    break
+        return found
+
+    async def _discover_accounts(self) -> bool:
         result = await self.supervisor.call("listAccounts", timeout=30)
         numbers: list[str] = []
         if isinstance(result, list):
@@ -450,17 +508,39 @@ class Bridge:
                 if isinstance(item, dict) and isinstance(item.get("number"), str):
                     numbers.append(item["number"])
         self.accounts = numbers
-        self._accounts_known = True
         if self.cfg.account and self.cfg.account in numbers:
             self.account = self.cfg.account
         elif numbers and not self.cfg.account:
             self.account = numbers[0]
-        elif self.cfg.account:
-            log.warning("configured account is not registered locally")
-            self.account = ""
         else:
             self.account = ""
-        log.info("%d local account(s); %s", len(numbers), "active" if self.account else "not linked")
+
+        if self.account:
+            self._accounts_known = True
+            self._account_retries = 0
+            self.supervisor.reset_backoff()
+            self.supervisor.last_error = ""
+            log.info("%d local account(s); active", len(numbers))
+            return False
+
+        disk = self._disk_accounts()
+        missing_on_disk = (self.cfg.account in disk) if self.cfg.account else bool(disk)
+        if missing_on_disk:
+            # Linked account(s) exist on disk, so signal-cli failed to load them
+            # (typically started at boot before the network came up). Keep
+            # accountsKnown False so clients do not prompt to re-link, and let
+            # _bootstrap_loop restart signal-cli with backoff.
+            self._accounts_known = False
+            self.supervisor.last_error = "waiting for network to load Signal account"
+            log.warning("signal-cli loaded %d of %d account(s) on disk; retrying", len(numbers), len(disk))
+            return True
+
+        self._accounts_known = True
+        self._account_retries = 0
+        if self.cfg.account:
+            log.warning("configured account is not registered locally")
+        log.info("%d local account(s); not linked", len(numbers))
+        return False
 
     def status(self) -> dict:
         return {
