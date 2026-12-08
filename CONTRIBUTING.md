@@ -152,6 +152,78 @@ private nested Hyprland. Look at every picture before committing it.
 8. Wait for CI checks to pass (external fork CI runs require maintainer
    approval).
 
+### A pull request that does more than one thing
+
+Because every merge is a squash, the PR title is the only commit that reaches
+`main`, so a PR normally contributes exactly **one** line to the release notes,
+however much it contains.
+
+When a PR carries several distinct changes, list them in an override block in
+the **PR body** and release-please will use those lines instead of the title:
+
+```
+BEGIN_COMMIT_OVERRIDE
+fix: keep the installer from truncating bindings.lua
+fix: keep the installer from corrupting the Omarchy menu
+test: run the installer end to end against a sandbox HOME
+END_COMMIT_OVERRIDE
+```
+
+Each line is an ordinary Conventional Commit and lands in its own section. The
+block only works with a squash merge, which is what this repository does.
+
+**The opening marker must appear exactly once in the body.** release-please takes
+the *first* occurrence as the start of the block, so a PR that also mentions the
+marker in prose (while explaining this very mechanism, say) makes it swallow
+the prose in between and try to parse list bullets as commits. Describe it as
+"the override block" rather than spelling the marker a second time.
+
+That failure is silent: release-please still exits 0 and the release proceeds.
+The symptoms are a changelog that is thinner than the work that landed, and a
+line in the release-please run log reading:
+
+```
+commit could not be parsed: <sha> <the PR title>
+error message: Error: unexpected token ' ' at 1:2, valid tokens [(, !, :]
+```
+
+followed by a `Considering: N commits` count lower than expected.
+
+To repair it, edit the merged PR's body so the marker appears once, then re-run
+the workflow:
+
+```
+gh run rerun "$(gh run list --workflow=release-please.yml --limit 1 --json databaseId -q '.[0].databaseId')"
+```
+
+This works on an already-merged PR as long as the release PR has not been merged
+yet, and it is how the v0.4.2 notes were corrected.
+
+## Releases
+
+release-please watches `main`. After a releasable commit lands it opens (or
+updates) a PR titled `chore(main): release X.Y.Z` that bumps `version` in
+`manifest.json`, updates `CHANGELOG.md` and `.release-please-manifest.json`.
+Merging that PR creates the `vX.Y.Z` tag and the GitHub Release.
+
+`changelog-sections` in `release-please-config.json` decides what appears in the
+notes. Release-please hides most types by default (only `feat`, `fix`, `perf`
+and `revert` would show), so every type this project uses is listed there
+explicitly with `hidden: false`. Only `chore` stays hidden, because
+release-please's own `chore(main): release X.Y.Z` commits would otherwise appear
+in the notes.
+
+One consequence is deliberate: release-please treats a visible type as
+*releasable*, so a `docs:`-only or `ci:`-only PR can open a release PR and bump
+the patch version. There is no way to show a type in the notes without making it
+releasable, and complete notes are worth the occasional extra patch release.
+
+GitHub does not run workflows on pull requests opened by the Actions token,
+so a fresh release PR shows no checks and the protected branch refuses it.
+Close and reopen it (`gh pr close N && gh pr reopen N`); CI then runs and the
+PR becomes mergeable. Nothing is built or uploaded: users install from the
+repository with `omarchy plugin add`, which clones the current `main`.
+
 ## Security vulnerabilities
 
 **Do not open public issues or pull requests for security vulnerabilities.**
