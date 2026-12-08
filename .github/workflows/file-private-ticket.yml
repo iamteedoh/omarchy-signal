@@ -43,7 +43,7 @@ jobs:
     steps:
       - name: Promote accepted discussion to tracked issue
         id: promote
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
         with:
           script: |
             const owner = context.repo.owner;
@@ -78,19 +78,30 @@ jobs:
               return;
             }
 
-            // Dedup: check whether an issue already references this exact Discussion URL.
+            // Dedup: reuse an existing open issue that already references this exact Discussion URL.
             const searchRes = await github.rest.search.issuesAndPullRequests({
-              q: `repo:${owner}/${repo} is:issue "${discussionUrl}"`,
+              q: `repo:${owner}/${repo} is:issue is:open "${discussionUrl}"`,
               per_page: 5,
             });
             const existingIssue = (searchRes.data.items || []).find(
-              (item) => !item.pull_request && (item.body || '').includes(discussionUrl)
+              (item) => !item.pull_request && item.state === 'open' && (item.body || '').includes(discussionUrl)
             );
 
             let issueNumber;
             if (existingIssue) {
               issueNumber = existingIssue.number;
-              core.info(`Discussion #${discussionNumber} already linked to issue #${issueNumber}.`);
+              const existingIssueLabels = new Set(
+                (existingIssue.labels || []).map((l) => (typeof l === 'string' ? l : l.name || '').toLowerCase())
+              );
+              if (!existingIssueLabels.has('accepted') && !existingIssueLabels.has('confirmed')) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  labels: ['feature', 'accepted'],
+                });
+              }
+              core.info(`Discussion #${discussionNumber} already linked to open issue #${issueNumber}.`);
             } else {
               const created = await github.rest.issues.create({
                 owner,
@@ -115,25 +126,9 @@ jobs:
               );
             }
 
-            if (repoNode.label && repoNode.label.id) {
-              try {
-                await github.graphql(
-                  `mutation($labelableId: ID!, $labelIds: [ID!]!) {
-                    addLabelsToLabelable(input: {labelableId: $labelableId, labelIds: $labelIds}) {
-                      clientMutationId
-                    }
-                  }`,
-                  {
-                    labelableId: discNode.id,
-                    labelIds: [repoNode.label.id],
-                  }
-                );
-              } catch (err) {
-                core.warning(`Could not add tracked label to Discussion #${discussionNumber}: ${err.message}`);
-              }
-            }
-
             core.setOutput('issue_number', String(issueNumber));
+            core.setOutput('discussion_id', discNode.id);
+            core.setOutput('tracked_label_id', (repoNode.label && repoNode.label.id) ? repoNode.label.id : '');
 
       - name: File private ticket for promoted issue
         if: steps.promote.outputs.issue_number != ''
@@ -214,6 +209,30 @@ jobs:
           with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
               summary.write(line + "\n")
           PY
+
+      - name: Mark discussion as tracked after filing succeeds
+        if: steps.promote.outputs.issue_number != '' && steps.promote.outputs.tracked_label_id != ''
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
+        env:
+          DISCUSSION_ID: ${{ steps.promote.outputs.discussion_id }}
+          TRACKED_LABEL_ID: ${{ steps.promote.outputs.tracked_label_id }}
+        with:
+          script: |
+            try {
+              await github.graphql(
+                `mutation($labelableId: ID!, $labelIds: [ID!]!) {
+                  addLabelsToLabelable(input: {labelableId: $labelableId, labelIds: $labelIds}) {
+                    clientMutationId
+                  }
+                }`,
+                {
+                  labelableId: process.env.DISCUSSION_ID,
+                  labelIds: [process.env.TRACKED_LABEL_ID],
+                }
+              );
+            } catch (err) {
+              core.warning(`Could not add tracked label to Discussion: ${err.message}`);
+            }
 
   file-issue:
     name: File private ticket
