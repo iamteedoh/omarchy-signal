@@ -6,9 +6,15 @@
 
 Use GitHub's private vulnerability reporting instead:
 
-1. Open the repository's **Security** tab.
-2. Select **Report a vulnerability**.
-3. Provide the details requested below.
+1. Open the repository's **Security** tab or go directly to
+   [Report a vulnerability](https://github.com/iamteedoh/omarchy-signal/security/advisories/new).
+2. Provide the details requested below.
+
+### Triage expectations
+
+This is a solo-maintained open-source project handled on a **best-effort**
+basis. Valid security reports are prioritized as time permits. There is no paid
+bug bounty program.
 
 If private reporting is unavailable, contact the maintainer through the
 [iamteedoh GitHub profile](https://github.com/iamteedoh).
@@ -268,7 +274,7 @@ usual kernel/cgroup protections.
 
 ## Reporting
 
-This repository is private for now; report issues to the maintainer directly.
+Report vulnerabilities privately via [GitHub Private Vulnerability Reporting](https://github.com/iamteedoh/omarchy-signal/security/advisories/new) — do not open public issues.
 Please do not post message contents or safety numbers in a report.
 
 ## Test coverage for the above

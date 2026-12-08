@@ -6,6 +6,14 @@
 [![Patreon](https://img.shields.io/badge/Patreon-support-f96854?logo=patreon)](https://patreon.com/iamteedoh)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/iamteedoh)
 
+> [!IMPORTANT]
+> **Contribution & Maintenance Policy:** This project is solo-maintained on a best-effort basis.
+> - **Bug fixes only:** Pull requests are only accepted for bugs that have a **confirmed** GitHub Issue first.
+> - **Feature requests:** Share ideas in [GitHub Discussions (Ideas)](https://github.com/iamteedoh/omarchy-signal/discussions/categories/ideas) — unsolicited feature PRs will be closed without review.
+> - **Want custom features?** Forking under the GPLv3 license is welcomed and encouraged (forks are self-supported).
+>
+> Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull request.
+
 Signal messenger for the [Omarchy](https://omarchy.org) desktop: a terminal
 client that renders images and links inline, popup notifications you can
 answer in place, a tabbed conversation window you can park in the scratchpad,
@@ -525,8 +533,8 @@ Your agent key and the Omarchy menu still open the agent as usual.
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for local
-setup, the validation suite, and the pull request process.
+Bug reports, feature ideas in Discussions, and bug-fix PRs for confirmed issues
+are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
 ## Support the Project
 
@@ -537,7 +545,7 @@ you, consider supporting development:
 - 🧡 [Patreon](https://patreon.com/iamteedoh)
 - ☕ [Buy Me a Coffee](https://buymeacoffee.com/iamteedoh)
 
-Stars, bug reports, and pull requests are just as appreciated!
+Stars, bug reports, and ideas in Discussions are just as appreciated!
 
 ## License
 
