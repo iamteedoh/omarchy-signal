@@ -59,6 +59,8 @@ jobs:
             }
 
             const body = pr.body || '';
+            // Strip HTML comments (e.g. template hints like "Fixes #123") before parsing links/checkboxes.
+            const visibleBody = body.replace(/<!--[\s\S]*?-->/g, '');
             const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const repoSlug = `${escapeRegExp(owner)}/${escapeRegExp(repo)}`;
             const linkRegex = new RegExp(
@@ -67,7 +69,7 @@ jobs:
             );
 
             const candidateNumbers = new Set();
-            for (const match of body.matchAll(linkRegex)) {
+            for (const match of visibleBody.matchAll(linkRegex)) {
               const num = Number(match[1]);
               if (Number.isInteger(num) && num > 0) {
                 candidateNumbers.add(num);
@@ -102,7 +104,7 @@ jobs:
                 }
                 rejectedReasons.push(`#${issueNumber} does not have the confirmed or accepted label`);
               } catch (err) {
-                if (err && err.status === 404) {
+                if (err && (err.status === 404 || err.status === 410)) {
                   rejectedReasons.push(`#${issueNumber} could not be found in ${owner}/${repo}`);
                 } else {
                   // Do not close PRs on transient API/network failures; surface error and exit non-zero.
@@ -192,7 +194,7 @@ jobs:
             }
 
             // Verify mandatory AI Assistance Disclosure checkbox without auto-closing.
-            const aiChecked = /-\s*\[[xX]\]\s*(?:No AI tools|AI tools assisted)/i.test(body);
+            const aiChecked = /-\s*\[[xX]\]\s*(?:No AI tools|AI tools assisted)/i.test(visibleBody);
             if (!aiChecked && pr.state === 'open') {
               const aiMarker = '<!-- oss-pr-policy:ai-disclosure -->';
               if (!hasCommentMarker(aiMarker)) {

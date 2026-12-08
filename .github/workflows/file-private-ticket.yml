@@ -78,14 +78,22 @@ jobs:
               return;
             }
 
-            // Dedup: reuse an existing open issue that already references this exact Discussion URL.
+            // Dedup: reuse only a maintainer/bot-promoted open issue matching exact provenance header.
+            const promotedPrefix = `Promoted from Discussion #${discussionNumber} (${discussionUrl}).`;
+            const trustedPromoters = new Set([owner.toLowerCase(), 'github-actions[bot]', 'app/github-actions']);
             const searchRes = await github.rest.search.issuesAndPullRequests({
               q: `repo:${owner}/${repo} is:issue is:open "${discussionUrl}"`,
-              per_page: 5,
+              per_page: 10,
             });
-            const existingIssue = (searchRes.data.items || []).find(
-              (item) => !item.pull_request && item.state === 'open' && (item.body || '').includes(discussionUrl)
-            );
+            const existingIssue = (searchRes.data.items || []).find((item) => {
+              const login = ((item.user && item.user.login) || '').toLowerCase();
+              return (
+                !item.pull_request &&
+                item.state === 'open' &&
+                trustedPromoters.has(login) &&
+                (item.body || '').startsWith(promotedPrefix)
+              );
+            });
 
             let issueNumber;
             if (existingIssue) {
