@@ -355,6 +355,103 @@ class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hist[-1]["senderName"], "Trinity")
             await c.close()
 
+    async def test_reaction_notifications_setting_and_sender_names(self):
+        from omarchy_signal.config import save_config
+
+        def incoming_reaction(target_ts, emoji_char, ts, *, number="+15550002222", name="Trinity", remove=False):
+            return {"envelope": {
+                "source": number, "sourceNumber": number,
+                "sourceUuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "sourceName": name, "sourceDevice": 1, "timestamp": ts,
+                "dataMessage": {
+                    "timestamp": ts,
+                    "reaction": {
+                        "emoji": emoji_char,
+                        "targetAuthorNumber": "+15550001111",
+                        "targetSentTimestamp": target_ts,
+                        "isRemove": remove,
+                    },
+                },
+            }}
+
+        async with BridgeHarness() as h:
+            events = []
+            c, hello = await self._client(h, on_event=lambda n, d: events.append((n, d)))
+            self.assertTrue(hello["reactionNotifications"])
+            await c.request("subscribe")
+
+            sent = await c.request("send", conversation="number:+15550002222", text="Meet at exit 04")
+            msg_ts = sent["ts"]
+
+            async def next_reaction(after_len):
+                for _ in range(100):
+                    r = [d for n, d in events[after_len:] if n == "reaction"]
+                    if r:
+                        return r[0]
+                    await asyncio.sleep(0.05)
+                self.fail("no reaction event")
+
+            # Incoming reaction notifies with sender name and message snippet.
+            mark = len(events)
+            h.inject(incoming_reaction(msg_ts, "🔥", msg_ts + 1))
+            r = await next_reaction(mark)
+            self.assertTrue(r["notify"])
+            self.assertEqual(r["senderName"], "Trinity")
+            self.assertEqual(r["preview"], 'Reacted 🔥 to "Meet at exit 04"')
+
+            # Reacting ourselves with a multi-codepoint ZWJ emoji works and does not notify.
+            mark = len(events)
+            await c.request("react", conversation="number:+15550002222", ts=msg_ts,
+                            author="number:+15550001111", emoji="🏳️‍🌈")
+            own = await next_reaction(mark)
+            self.assertFalse(own["notify"])
+            self.assertTrue(own["outgoing"])
+
+            # History includes resolved reactionNames for hover tooltips.
+            hist = await c.request("history", conversation="number:+15550002222")
+            self.assertEqual(hist[-1]["reactions"]["number:+15550002222"], "🔥")
+            self.assertEqual(hist[-1]["reactions"]["number:+15550001111"], "🏳️‍🌈")
+            self.assertEqual(hist[-1]["reactionNames"]["number:+15550002222"], "Trinity")
+            self.assertEqual(hist[-1]["reactionNames"]["number:+15550001111"], "You")
+
+            # Disabling reaction_notifications applies live via reloadConfig.
+            disk = Config.from_dict({k: getattr(h.cfg, k) for k in h.cfg.__dataclass_fields__})
+            disk.reaction_notifications = False
+            save_config(disk, h.paths)
+            res = await c.request("reloadConfig")
+            self.assertIn("reaction_notifications", res["applied"])
+            self.assertFalse((await c.request("status"))["reactionNotifications"])
+
+            mark = len(events)
+            h.inject(incoming_reaction(msg_ts, "👍", msg_ts + 2))
+            r = await next_reaction(mark)
+            self.assertFalse(r["notify"])
+
+            # Re-enable and check notification_content privacy + removal suppression.
+            disk.reaction_notifications = True
+            disk.notification_content = "name-only"
+            save_config(disk, h.paths)
+            await c.request("reloadConfig")
+            mark = len(events)
+            h.inject(incoming_reaction(msg_ts, "❤️", msg_ts + 3))
+            r = await next_reaction(mark)
+            self.assertTrue(r["notify"])
+            self.assertEqual((r["senderName"], r["preview"]), ("Trinity", "New reaction"))
+
+            mark = len(events)
+            h.inject(incoming_reaction(msg_ts, "❤️", msg_ts + 4, remove=True))
+            r = await next_reaction(mark)
+            self.assertFalse(r["notify"])
+            self.assertTrue(r["removed"])
+
+            # Muted conversations suppress reaction notifications.
+            await c.request("mute", conversation="number:+15550002222", muted=True)
+            mark = len(events)
+            h.inject(incoming_reaction(msg_ts, "🎉", msg_ts + 5))
+            r = await next_reaction(mark)
+            self.assertFalse(r["notify"])
+            await c.close()
+
     async def test_message_actions_delete_edit(self):
         async with BridgeHarness() as h:
             events = []

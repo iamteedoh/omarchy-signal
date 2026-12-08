@@ -8,6 +8,7 @@ log_level = "info"   # debug | info | warning | error (restart)
 # ── Notifications ──
 notifications = "popup"   # popup: click-to-reply toast · system: plain Omarchy notification · off
 notification_content = "name-and-message"   # What a popup reveals: sender and text, sender only, or neither
+reaction_notifications = true   # Show a notification when someone reacts to a message
 notification_timeout_ms = 8000   # How long a popup stays on screen
 respect_dnd = true   # No popups while Omarchy's Do Not Disturb is on (unread counts still update)
 notification_sound = ""   # A .wav/.ogg/.oga file played with each popup (pw-play); empty for silence
@@ -24,6 +25,11 @@ link_previews = false   # Like Signal's Generate link previews: a link you send 
 download_attachments = true   # Fetch attachments as messages arrive (restart)
 attachment_thumbnails = true   # Picture tiles in the attachment picker; off shows a plain file list
 save_dir = "~/Downloads"   # Folder used by the attachment menu's save action
+save_recordings = true   # Save recorded voice and video clips locally once recording stops (trimmed clips save as new files)
+recordings_per_contact_folder = true   # Create a subfolder named after the person you are messaging inside your default audio and video save folders
+mute_scrub_audio = false   # Silence audio playback while dragging trim handles on voice and video previews
+audio_recordings_dir = "~/Signal Recordings"   # Default folder for saved audio recordings
+video_recordings_dir = "~/Signal Recordings"   # Default folder for saved video recordings
 emoji_autoconvert = true   # As you type (after the space) and on send; off sends them exactly as written
 message_layout = "left"   # left: everything left-aligned · bubbles: yours on the right
 # ── Appearance ──

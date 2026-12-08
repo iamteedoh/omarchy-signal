@@ -378,6 +378,36 @@ class RenderTests(unittest.TestCase):
         app.draw()
         self.assert_clean(app.term.text())
 
+    def test_reaction_event_toasts_and_names(self):
+        app = make_app()
+        seed(app)
+        other = app.conversations[1]["key"]
+
+        async def go():
+            await app._on_event("reaction", {
+                "conversation": other, "ts": 1, "sender": "number:+15550003333",
+                "senderName": "Morpheus", "emoji": "🔥", "preview": 'Reacted 🔥 to "yo"',
+                "outgoing": False, "notify": True, "removed": False,
+            })
+        asyncio.run(go())
+        self.assertIn("Morpheus", app.toast)
+        self.assertIn("🔥", app.toast)
+        # Suppressed when notify is False.
+        app.toast = ""
+        asyncio.run(app._on_event("reaction", {
+            "conversation": other, "ts": 1, "sender": "number:+15550003333",
+            "senderName": "Morpheus", "emoji": "👍", "preview": 'Reacted 👍 to "yo"',
+            "outgoing": False, "notify": False, "removed": False,
+        }))
+        self.assertEqual(app.toast, "")
+        # Message info uses bridge-supplied reactionNames.
+        lines = app._message_info({
+            "senderName": "Trinity", "ts": 1700000000000, "status": "read",
+            "reactions": {"number:+15550003333": "🏳️‍🌈"},
+            "reactionNames": {"number:+15550003333": "Morpheus"},
+        })
+        self.assertTrue(any("🏳️‍🌈 Morpheus" in ln for ln in lines), lines)
+
 
 if __name__ == "__main__":
     unittest.main()

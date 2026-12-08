@@ -51,6 +51,9 @@ class EmojiTests(unittest.TestCase):
                          "Emoji.js is stale: run scripts/gen_emoji_js.py")
 
     def test_table_is_sane(self):
+        self.assertGreaterEqual(len(emoji.CATEGORIES), 6)
+        cat_ids = [cid for cid, _label, _icon, _items in emoji.CATEGORIES]
+        self.assertEqual(len(cat_ids), len(set(cat_ids)))
         for code, glyph in emoji.SHORTCODES.items():
             self.assertRegex(code, r"^[a-z0-9_+\-]+$")
             self.assertTrue(glyph and not glyph.isascii(), code)

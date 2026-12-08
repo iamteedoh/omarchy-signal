@@ -51,6 +51,7 @@ Item {
   readonly property bool unlinked: root.connected && root.accountsKnown && !root.linked
   property int unread: 0
   property bool previewEnabled: true
+  property bool reactionNotifications: true
   property int toastTimeoutMs: 8000
   property string notificationMode: "popup"
   property bool respectDnd: true
@@ -375,6 +376,18 @@ Item {
   property string replyKey: ""
   property string replyName: ""
 
+  // Native settings dialog state.
+  property bool settingsOpen: false
+
+  function openSettings() {
+    root.settingsOpen = true
+    settingsView.load()
+  }
+
+  function closeSettings() {
+    root.settingsOpen = false
+  }
+
   // Device-linking QR code, shown for terminals that cannot draw images.
   property bool qrOpen: false
   property string qrPath: ""
@@ -415,6 +428,7 @@ Item {
     root.accountsKnown = "accountsKnown" in d ? d.accountsKnown === true : root.connected
     if (typeof d.unread === "number") root.setUnread(d.unread)
     if ("notificationPreview" in d) root.previewEnabled = d.notificationPreview !== false
+    if ("reactionNotifications" in d) root.reactionNotifications = d.reactionNotifications !== false
     if (typeof d.notificationTimeoutMs === "number") root.toastTimeoutMs = Math.max(1000, Math.min(120000, d.notificationTimeoutMs))
     if (typeof d.notifications === "string") root.notificationMode = d.notifications
     if ("respectDnd" in d) root.respectDnd = d.respectDnd !== false
@@ -482,14 +496,17 @@ Item {
     // Conversation views (popup and the chat window) follow their own thread.
     if (root.replyOpen) replyView.onEvent(name, d)
     if (root.chatView) root.chatView.onEvent(name, d)
-    if (name !== "message") return
-    if (typeof d.conversation === "string" && d.outgoing !== true
+    if (name !== "message" && name !== "reaction") return
+    if (name === "message" && typeof d.conversation === "string" && d.outgoing !== true
         && root.windows.indexOf(d.conversation) >= 0 && (d.conversation !== root.activeTab || !root.chatSeen)) {
       var u = root.tabUnread; u[d.conversation] = true; root.tabUnread = u
       root.refreshTabs()
     }
-    if (d.call === true) return                    // a call's own line in the history: the call already announced itself
-    var toast = Model.toastFromMessage(d, root.previewEnabled)
+    if (name === "message" && d.call === true) return  // a call's own line in the history: the call already announced itself
+    if (name === "reaction" && !root.reactionNotifications) return
+    var toast = name === "reaction"
+        ? Model.toastFromReaction(d, root.previewEnabled)
+        : Model.toastFromMessage(d, root.previewEnabled)
     if (!toast) return
     if (root.replyOpen && root.replyKey === toast.key) return
     if (root.chatSeen && toast.key === root.activeTab) return   // the chat window is showing it, and has the focus
@@ -633,7 +650,8 @@ Item {
     function raise(key: string): string { return root.raiseWindow(key) ? "ok" : "unknown" }
     function closeChatWindow(): string { root.windows = []; root.activeTab = ""; root.refreshTabs(); return "ok" }
     function dismiss(): string { root.dismissAll(); return "ok" }
-    function close(): string { root.closeReply(); return "ok" }
+    function close(): string { root.closeReply(); root.closeSettings(); return "ok" }
+    function settings(): string { root.openSettings(); return "ok" }
     function demo(): string { root.execArgv([root.cliPath, "demo"]); return "ok" }
     function toasts(): string { return String(toastModel.count) }
     function showQr(path: string): string { return root.showQr(path) ? "ok" : "refused" }
@@ -641,7 +659,7 @@ Item {
     function unread(): string { return String(root.unread) }
     function state(): string {
       return JSON.stringify({ connected: root.connected, linked: root.linked, accountsKnown: root.accountsKnown, unread: root.unread,
-                              mode: root.notificationMode, dnd: root.dnd, respectDnd: root.respectDnd,
+                              mode: root.notificationMode, reactionNotifications: root.reactionNotifications, dnd: root.dnd, respectDnd: root.respectDnd,
                               version: root.loadedVersion, diskVersion: root.diskVersion, bridgeVersion: root.bridgeVersion,
                               latestVersion: root.latestVersion })
     }
@@ -731,7 +749,7 @@ Item {
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.namespace: "omarchy-signal-reply"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: root.replyOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: root.replyOpen && !root.settingsOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
 
     Rectangle {
       anchors.fill: parent
@@ -798,6 +816,7 @@ Item {
           onRequestMuteScrubAudio: function(on) { root.setMuteScrubAudio(on) }
           onRequestAudioRecordingsDir: function(dir) { root.setAudioRecordingsDir(dir) }
           onRequestVideoRecordingsDir: function(dir) { root.setVideoRecordingsDir(dir) }
+          onRequestSettings: root.openSettings()
           onRequestClose: root.closeReply()
           onRequestTerminal: root.openTerminal(root.replyKey)
           onRequestDetach: { var k = root.replyKey; root.closeReply(); root.openWindow(k, root.replyName) }
@@ -890,6 +909,7 @@ Item {
         onRequestMuteScrubAudio: function(on) { root.setMuteScrubAudio(on) }
         onRequestAudioRecordingsDir: function(dir) { root.setAudioRecordingsDir(dir) }
         onRequestVideoRecordingsDir: function(dir) { root.setVideoRecordingsDir(dir) }
+        onRequestSettings: root.openSettings()
         detached: true
         siblings: root.windowTabs
         // Focused, not merely open: see ConversationView.seen.
@@ -1055,6 +1075,63 @@ Item {
             }
           }
         }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- settings dialog
+
+  PanelWindow {
+    id: settingsWindow
+    property real reveal: root.settingsOpen ? 1 : 0
+    Behavior on reveal { NumberAnimation { duration: root.ms(180); easing.type: Easing.OutCubic } }
+    visible: reveal > 0.001
+    anchors { top: true; bottom: true; left: true; right: true }
+    color: "transparent"
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "omarchy-signal-settings"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: root.settingsOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+
+    Rectangle {
+      anchors.fill: parent
+      color: Commons.Color.menu.scrim
+      opacity: settingsWindow.reveal
+      MouseArea { anchors.fill: parent; onClicked: root.closeSettings() }
+    }
+
+    Item {
+      anchors.fill: parent
+      focus: true
+      Keys.onEscapePressed: root.closeSettings()
+
+      BorderSurface {
+        id: settingsDialog
+        anchors.centerIn: parent
+        anchors.verticalCenterOffset: Style.space(12) * (1 - settingsWindow.reveal)
+        width: Math.min(parent.width - Style.space(48), Style.space(680))
+        height: Math.min(parent.height - Style.space(48), Style.space(680))
+        color: Util.alpha(Commons.Color.popups.background, root.surfaceAlpha(0.98))
+        borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
+        radius: Style.cornerRadius
+        opacity: settingsWindow.reveal
+        scale: 0.97 + 0.03 * settingsWindow.reveal
+        MouseArea { anchors.fill: parent; onClicked: {} }
+
+        SettingsView {
+          id: settingsView
+          anchors.fill: parent
+          anchors.margins: Style.spacing.panelPadding
+          cliPath: root.cliPath
+          active: root.settingsOpen
+          onRequestClose: root.closeSettings()
+        }
+      }
+      HudFrame {
+        anchors.fill: settingsDialog
+        anchors.margins: -Style.space(8)
+        arm: Style.space(18)
+        lock: settingsWindow.reveal
       }
     }
   }

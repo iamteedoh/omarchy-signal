@@ -455,10 +455,18 @@ class App:
             for m in self.messages.get(key, []):
                 if m.get("ts") == data.get("ts"):
                     reactions = m.setdefault("reactions", {})
+                    names = m.setdefault("reactionNames", {})
+                    sender = data.get("sender", "")
                     if data.get("removed"):
-                        reactions.pop(data.get("sender", ""), None)
+                        reactions.pop(sender, None)
+                        names.pop(sender, None)
                     else:
-                        reactions[data.get("sender", "")] = data.get("emoji", "")
+                        reactions[sender] = data.get("emoji", "")
+                        if data.get("senderName") and data.get("senderName") != "Signal":
+                            names[sender] = data.get("senderName")
+            if key != self.active_key and not data.get("outgoing") and data.get("notify"):
+                preview = data.get("preview") or f"Reacted {data.get('emoji', '')}"
+                self.show_toast(f"{clean_name(data.get('senderName', '?'))}: {preview}", 4)
         elif name == "deleted":
             for m in self.messages.get(data.get("conversation", ""), []):
                 if m.get("ts") == data.get("ts"):
@@ -879,7 +887,8 @@ class App:
         if m.get("expiresIn"):
             lines.append(f"Expires   after {self._fmt_duration(int(m['expiresIn']))}")
         if m.get("reactions"):
-            lines.append("Reactions " + "  ".join(f"{clean_name(e, max_length=8)} {self._who(k)}" for k, e in m["reactions"].items()))
+            rnames = m.get("reactionNames") if isinstance(m.get("reactionNames"), dict) else {}
+            lines.append("Reactions " + "  ".join(f"{clean_name(e, max_length=16)} {rnames.get(k) or self._who(k)}" for k, e in m["reactions"].items()))
         for a in m.get("attachments", []):
             lines.append(f"File      {self._attachment_filename(a)} · {a.get('contentType', '')} · {self._fmt_size(int(a.get('size', 0) or 0))}")
         return lines
@@ -899,7 +908,7 @@ class App:
         try:
             if action == "react" and target:
                 glyph = emoji.replace_shortcodes(q) if q else ""
-                glyph = clean_name(glyph, max_length=8)
+                glyph = clean_name(glyph, max_length=16)
                 if not glyph:
                     self.close_overlay()
                     return
@@ -1748,11 +1757,12 @@ class App:
             if not target or not self.client:
                 self.overlay_message = "nothing to react to"
                 return
-            emoji = clean_name(q, max_length=8)
-            if not emoji:
+            glyph = emoji.replace_shortcodes(q) if q else ""
+            glyph = clean_name(glyph, max_length=16)
+            if not glyph:
                 self.close_overlay()
                 return
-            await self.client.request("react", conversation=self.active_key, ts=target["ts"], author=target["sender"], emoji=emoji)
+            await self.client.request("react", conversation=self.active_key, ts=target["ts"], author=target["sender"], emoji=glyph)
             self.close_overlay()
         elif name == "search":
             if self.overlay_results:

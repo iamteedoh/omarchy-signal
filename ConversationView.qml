@@ -157,6 +157,7 @@ Item {
   signal requestMuteScrubAudio(bool muted)
   signal requestAudioRecordingsDir(string dir)
   signal requestVideoRecordingsDir(string dir)
+  signal requestSettings()
 
   // ---- telemetry
   //
@@ -1270,7 +1271,7 @@ Item {
 
   property var siblings: []              // every tab of the chat window: [{key, name, unread}]
 
-  // Esc peels one layer at a time: recording → video → help → picker → menus and confirmations →
+  // Esc peels one layer at a time: recording → video → help → pickers → menus and confirmations →
   // text selection → message actions → quote → the window.
   function handleEscape() {
     if (view.videoRecorderOpen) { videoRecorderBar.cancelAll(); composer.forceActiveFocus(); return true }
@@ -1278,6 +1279,7 @@ Item {
     if (view.voiceRecorderOpen || view.draftVoicePath.length > 0) { view.closeVoiceRecorder(); composer.forceActiveFocus(); return true }
     if (view.activeVideoKey.length > 0) { view.activeVideoKey = ""; composer.forceActiveFocus(); return true }
     if (view.helpOpen) { view.helpOpen = false; composer.forceActiveFocus(); return true }
+    if (view.emojiPickerOpen) { view.closeEmojiPicker(); return true }
     if (view.pickerOpen) { view.pickerOpen = false; composer.forceActiveFocus(); return true }
     if (view.chatMenuOpen) { view.chatMenuOpen = false; view.confirmDeleteChat = false; composer.forceActiveFocus(); return true }
     if (view.confirmDeleteTs) { view.confirmDeleteTs = 0; composer.forceActiveFocus(); return true }
@@ -1313,6 +1315,7 @@ Item {
       { key: "Ctrl+Shift+R", does: "record a video message" } ] },
     { title: "Window", rows: [
       { key: "Ctrl+Tab", does: "next chat (Shift: previous)" }, { key: "Esc", does: "close one layer, then the chat" },
+      { key: "Ctrl+,", does: "settings" },
       { key: "Ctrl+T", does: "telemetry on or off" },
       { key: "Ctrl+Shift+C", does: "call this person" }, { key: "Ctrl+Shift+A", does: "answer a ringing call" },
       { key: "Ctrl+Shift+H", does: "hang up or decline" }, { key: "Ctrl+Shift+M", does: "mute your microphone" },
@@ -1343,7 +1346,7 @@ Item {
       if (k < threadModel.count) {
         var have = threadModel.get(k)
         if (Number(have.ts) === Number(row.ts) && !!have.outgoing === !!row.outgoing) {
-          if (have.body !== row.body || have.status !== row.status || have.reactions !== row.reactions || have.edited !== row.edited
+          if (have.body !== row.body || have.status !== row.status || have.reactions !== row.reactions || have.reactionsJson !== row.reactionsJson || have.edited !== row.edited
               || have.deleted !== row.deleted || have.image !== row.image || have.filesText !== row.filesText || have.quote !== row.quote
               || have.audio !== row.audio || have.audioName !== row.audioName || have.audioVoiceNote !== row.audioVoiceNote || have.audioSize !== row.audioSize
               || have.video !== row.video || have.videoName !== row.videoName || have.videoW !== row.videoW || have.videoH !== row.videoH || have.videoSize !== row.videoSize
@@ -1368,7 +1371,51 @@ Item {
   property string error: ""
   property real selectedTs: 0            // message with the action row open (Signal timestamps overflow a QML int)
   property bool emojiRowOpen: false
+  property bool emojiPickerOpen: false
+  property var emojiTarget: null         // message row the full emoji picker will react to
+  property string emojiCategory: "all"
+  property string emojiFilter: ""
+  property int emojiIndex: 0
+  property string emojiHoverLabel: ""
   readonly property var quickEmojis: ["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "🎉"]
+  readonly property var emojiTabs: [{ id: "all", label: "All emoji", icon: "All" }].concat(Emoji.CATEGORIES)
+  readonly property var emojiVisible: Emoji.filterEmoji(view.emojiFilter, view.emojiCategory)
+
+  function openEmojiPicker(row) {
+    if (!row || row.deleted) return
+    view.helpOpen = false
+    view.pickerOpen = false
+    view.emojiTarget = row
+    view.emojiCategory = "all"
+    view.emojiFilter = ""
+    view.emojiIndex = 0
+    view.emojiHoverLabel = ""
+    emojiFilterField.text = ""
+    view.emojiPickerOpen = true
+    Qt.callLater(function() { emojiFilterField.forceActiveFocus() })
+  }
+
+  function closeEmojiPicker() {
+    view.emojiPickerOpen = false
+    view.emojiTarget = null
+    view.emojiHoverLabel = ""
+    composer.forceActiveFocus()
+  }
+
+  function emojiMove(delta) {
+    var n = view.emojiVisible.length
+    if (n === 0) return
+    view.emojiIndex = Math.max(0, Math.min(n - 1, view.emojiIndex + delta))
+    emojiGrid.positionViewAtIndex(view.emojiIndex, GridView.Contain)
+  }
+
+  function emojiChoose() {
+    var items = view.emojiVisible
+    if (items.length && view.emojiTarget) {
+      var pick = items[Math.max(0, Math.min(items.length - 1, view.emojiIndex))]
+      view.react(view.emojiTarget, pick.glyph)
+    }
+  }
 
   implicitWidth: Style.space(640)
   implicitHeight: Style.space(560)
@@ -1408,6 +1455,10 @@ Item {
     view.confirmDeleteChat = false
     view.chatMenuOpen = false
     view.emojiRowOpen = false
+    view.emojiPickerOpen = false
+    view.emojiTarget = null
+    view.emojiFilter = ""
+    view.emojiHoverLabel = ""
     view.pickerOpen = false
     view.reloadPending = false
     view.expiration = 0
@@ -1507,7 +1558,7 @@ Item {
       if (key === view.conversationKey) {
         if (ok && Array.isArray(rows)) {
           if (wantStats) { view.now = Date.now(); view.stats = Telemetry.threadStats(rows, view.now) }
-          view.applyThread(Model.threadRows(rows, 60))
+          view.applyThread(Model.threadRows(rows, 60, view.account))
           var y = view.savedY
           Qt.callLater(function() {
             if (view.stickToBottom) view.pinToBottom(); else list.contentY = view.clampY(list, y)
@@ -1620,12 +1671,16 @@ Item {
     }, 70000)
   }
 
-  function react(row, emojiText) {
+  function react(row, emojiText, remove) {
+    if (!row) return
     var author = row.outgoing ? ("number:" + view.account) : row.sender
-    var params = Model.reactParams(view.conversationKey, row.ts, author, emojiText)
+    var params = Model.reactParams(view.conversationKey, row.ts, author, emojiText, remove === true)
     if (!params) { view.error = "cannot react to that message"; return }
     view.act("react", params, "")
     view.emojiRowOpen = false
+    view.emojiPickerOpen = false
+    view.emojiTarget = null
+    view.emojiHoverLabel = ""
     view.selectedTs = 0
   }
 
@@ -1722,6 +1777,8 @@ Item {
 
   function pickAttachment() {
     view.helpOpen = false
+    view.emojiPickerOpen = false
+    view.emojiTarget = null
     view.pickerOpen = true
     view.pickerFilter = ""
     view.pickerIndex = 0
@@ -1858,6 +1915,12 @@ Item {
         visible: view.conversationKey.length > 0
         selected: view.chatMenuOpen
         onClicked: { view.chatMenuOpen = !view.chatMenuOpen; view.confirmDeleteChat = false }
+      }
+      Button {
+        objectName: "settingsButton"
+        iconText: "󰒓"
+        tooltipText: "Settings (Ctrl+,)"
+        onClicked: view.requestSettings()
       }
       Button { iconText: "󰆍"; tooltipText: "Open in the terminal client"; onClicked: view.requestTerminal() }
       Button { visible: !view.detached; iconText: "󰏌"; tooltipText: "Move to the chat window"; onClicked: view.requestDetach() }
@@ -2165,6 +2228,7 @@ Item {
             required property bool deleted
             required property string quote
             required property string reactions
+            required property string reactionsJson
             required property string day
             required property bool newDay
             required property bool firstOfRun
@@ -2177,6 +2241,7 @@ Item {
             // What the view's functions take: a plain copy of this row.
             readonly property var message: ({ ts: row.ts, who: row.who, sender: row.sender, outgoing: row.outgoing,
                                               body: row.body, deleted: row.deleted })
+            readonly property var reactionList: Model.parseReactionGroups(row.reactionsJson)
             readonly property bool selected: view.selectedTs === row.ts
 
             width: list.width
@@ -2614,13 +2679,25 @@ Item {
                       font.family: Style.font.family
                       font.pixelSize: Style.font.body
                     }
-                    Text {
-                      visible: row.reactions.length > 0
-                      text: row.reactions
-                      textFormat: Text.PlainText
-                      color: view.fg
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.body
+                    Flow {
+                      visible: row.reactionList.length > 0
+                      Layout.fillWidth: true
+                      spacing: Style.space(4)
+                      Repeater {
+                        model: row.reactionList
+                        delegate: Button {
+                          required property var modelData
+                          bordered: true
+                          selected: modelData.mine === true
+                          text: modelData.label
+                          fontSize: Style.font.bodySmall
+                          horizontalPadding: Style.space(6)
+                          verticalPadding: Style.space(2)
+                          foreground: view.fg
+                          tooltipText: modelData.tooltip
+                          onClicked: if (!row.deleted) view.react(row.message, modelData.emoji, modelData.mine === true)
+                        }
+                      }
                     }
                     Text {
                       visible: row.expiresIn.length > 0
@@ -2643,56 +2720,83 @@ Item {
                 x: Style.space(24)
                 sourceComponent: Item {
                   id: actionsRoot
-                  implicitWidth: actions.implicitWidth
+                  readonly property real maxW: Math.max(Style.space(200), list.width - Style.space(32))
+                  implicitWidth: Math.min(maxW, actions.implicitWidth)
                   implicitHeight: actions.implicitHeight + Style.space(8)
                   opacity: 0
                   Component.onCompleted: opacity = 1
                   Behavior on opacity { NumberAnimation { duration: view.ms(120) } }
                   readonly property bool confirming: view.confirmDeleteTs === row.ts
-                  RowLayout {
+                  Column {
                     id: actions
                     y: Style.space(4)
+                    width: actionsRoot.maxW
                     spacing: Style.space(4)
-                    Button { bordered: true; visible: !actionsRoot.confirming; iconText: "󰑚"; text: "Reply"; onClicked: view.quoteRow(row.message) }
-                    Button { bordered: true; visible: !actionsRoot.confirming && !row.deleted; text: "React"; selected: view.emojiRowOpen; onClicked: view.emojiRowOpen = !view.emojiRowOpen }
-                    Repeater {
-                      model: view.emojiRowOpen && !actionsRoot.confirming ? view.quickEmojis : []
-                      delegate: Button { required property string modelData; text: modelData; onClicked: view.react(row.message, modelData) }
+                    readonly property real btnH: Math.max(Style.spacing.controlHeight, replyBtn.implicitHeight)
+                    Flow {
+                      width: parent.width
+                      spacing: Style.space(4)
+                      Button { id: replyBtn; bordered: true; height: actions.btnH; visible: !actionsRoot.confirming; iconText: "󰑚"; text: "Reply"; onClicked: view.quoteRow(row.message) }
+                      Button { bordered: true; height: actions.btnH; visible: !actionsRoot.confirming && !row.deleted; iconText: "󰇵"; text: "React"; selected: view.emojiRowOpen; onClicked: view.emojiRowOpen = !view.emojiRowOpen }
+                      Button {
+                        bordered: true
+                        height: actions.btnH
+                        visible: !actionsRoot.confirming && !row.deleted
+                        iconText: "󰆏"; text: "Copy"
+                        onClicked: view.copyText(bodyText.selectedText.length > 0 ? bodyText.selectedText : row.body)
+                      }
+                      Button {
+                        bordered: true
+                        height: actions.btnH
+                        visible: !actionsRoot.confirming
+                        iconText: "󰆴"; text: "Delete"
+                        onClicked: { view.confirmDeleteTs = row.ts; view.emojiRowOpen = false }
+                      }
+                      // Asked before anything is deleted, and says which of the two it is.
+                      Text {
+                        visible: actionsRoot.confirming
+                        height: actions.btnH
+                        verticalAlignment: Text.AlignVCenter
+                        text: "Delete"
+                        textFormat: Text.PlainText
+                        color: view.dim
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.body
+                      }
+                      Button { bordered: true; height: actions.btnH; visible: actionsRoot.confirming; text: "for me"; onClicked: view.deleteMessage(row.message, false) }
+                      Button {
+                        // Your own messages only; past Signal's one-day window it says so
+                        // rather than disappearing, so "for me" is not the only thing left.
+                        readonly property string refusal: actionsRoot.confirming ? view.everyoneRefusal(row.message) : ""
+                        bordered: true
+                        height: actions.btnH
+                        text: refusal === "" ? "for everyone" : "for everyone: only within 24 h"
+                        enabled: refusal === ""
+                        opacity: enabled ? 1 : 0.5
+                        visible: actionsRoot.confirming && row.outgoing && !row.deleted
+                        onClicked: view.deleteMessage(row.message, true)
+                      }
+                      Button { bordered: true; height: actions.btnH; visible: actionsRoot.confirming; text: "cancel"; onClicked: view.confirmDeleteTs = 0 }
                     }
-                    Button {
-                      bordered: true
-                      visible: !actionsRoot.confirming && !row.deleted
-                      iconText: "󰆏"; text: "Copy"
-                      onClicked: view.copyText(bodyText.selectedText.length > 0 ? bodyText.selectedText : row.body)
+                    Flow {
+                      visible: view.emojiRowOpen && !actionsRoot.confirming && !row.deleted
+                      width: parent.width
+                      spacing: Style.space(4)
+                      Repeater {
+                        model: view.emojiRowOpen && !actionsRoot.confirming && !row.deleted ? view.quickEmojis : []
+                        delegate: Button { required property string modelData; height: actions.btnH; text: modelData; onClicked: view.react(row.message, modelData) }
+                      }
+                      Button {
+                        objectName: "moreEmojiButton"
+                        bordered: true
+                        height: actions.btnH
+                        iconText: "󰐕"
+                        text: "More…"
+                        tooltipText: "Open full emoji picker"
+                        selected: view.emojiPickerOpen && view.emojiTarget !== null && view.emojiTarget.ts === row.ts
+                        onClicked: view.openEmojiPicker(row.message)
+                      }
                     }
-                    Button {
-                      bordered: true
-                      visible: !actionsRoot.confirming
-                      iconText: "󰆴"; text: "Delete"
-                      onClicked: { view.confirmDeleteTs = row.ts; view.emojiRowOpen = false }
-                    }
-                    // Asked before anything is deleted, and says which of the two it is.
-                    Text {
-                      visible: actionsRoot.confirming
-                      text: "Delete"
-                      textFormat: Text.PlainText
-                      color: view.dim
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.body
-                    }
-                    Button { bordered: true; visible: actionsRoot.confirming; text: "for me"; onClicked: view.deleteMessage(row.message, false) }
-                    Button {
-                      // Your own messages only; past Signal's one-day window it says so
-                      // rather than disappearing, so "for me" is not the only thing left.
-                      readonly property string refusal: actionsRoot.confirming ? view.everyoneRefusal(row.message) : ""
-                      bordered: true
-                      text: refusal === "" ? "for everyone" : "for everyone: only within 24 h"
-                      enabled: refusal === ""
-                      opacity: enabled ? 1 : 0.5
-                      visible: actionsRoot.confirming && row.outgoing && !row.deleted
-                      onClicked: view.deleteMessage(row.message, true)
-                    }
-                    Button { bordered: true; visible: actionsRoot.confirming; text: "cancel"; onClicked: view.confirmDeleteTs = 0 }
                   }
                 }
               }
@@ -2963,6 +3067,165 @@ Item {
                   }
                   MouseArea { id: tileHover; anchors.fill: parent; hoverEnabled: true; onClicked: view.chooseRow(modelData) }
                 }
+              }
+            }
+          }
+        }
+
+        // Full reaction emoji picker, taking room from the thread while open.
+        Rectangle {
+          id: emojiPicker
+          objectName: "emojiPicker"
+          readonly property real wanted: Style.space(300)
+          property real reveal: view.emojiPickerOpen ? 1 : 0
+          Behavior on reveal { NumberAnimation { duration: view.ms(160); easing.type: Easing.OutCubic } }
+          visible: reveal > 0.01
+          opacity: reveal
+          Layout.fillWidth: true
+          Layout.preferredHeight: wanted * reveal
+          clip: true
+          color: Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
+          border.color: Style.normalBorderFor(Commons.Color.popups.text, Commons.Color.accent)
+          border.width: 1
+          radius: Style.cornerRadius
+
+          ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: Style.space(10)
+            spacing: Style.space(8)
+
+            RowLayout {
+              id: emojiHead
+              Layout.fillWidth: true
+              spacing: Style.space(4)
+              Repeater {
+                model: view.emojiTabs
+                delegate: Button {
+                  required property var modelData
+                  text: modelData.icon
+                  tooltipText: modelData.label
+                  selected: view.emojiFilter.length === 0 && view.emojiCategory === modelData.id
+                  horizontalPadding: Style.space(6)
+                  onClicked: {
+                    view.emojiCategory = modelData.id
+                    view.emojiFilter = ""
+                    emojiFilterField.text = ""
+                    view.emojiIndex = 0
+                    emojiGrid.contentY = 0
+                    emojiFilterField.forceActiveFocus()
+                  }
+                }
+              }
+              TextField {
+                id: emojiFilterField
+                objectName: "emojiFilterField"
+                Layout.fillWidth: true
+                foreground: view.fg
+                verticalPadding: Style.space(4)
+                placeholderText: "Search emoji or paste any…"
+                onTextChanged: { view.emojiFilter = text; view.emojiIndex = 0; emojiGrid.contentY = 0 }
+                QQC.ContextMenu.menu: null
+                PasteGuard { id: emojiFilterPaste; target: emojiFilterField; cliPath: view.cliPath; singleLine: true }
+                Keys.onEscapePressed: function(e) { view.handleEscape(); e.accepted = true }
+                Keys.onReturnPressed: view.emojiChoose()
+                Keys.onPressed: function(e) {
+                  if (emojiFilterPaste.handleKey(e)) return
+                  var perRow = Math.max(1, Math.floor(emojiGrid.width / emojiGrid.cellWidth))
+                  if (e.key === Qt.Key_Down) { view.emojiMove(perRow); e.accepted = true }
+                  else if (e.key === Qt.Key_Up) { view.emojiMove(-perRow); e.accepted = true }
+                  else if (e.key === Qt.Key_Right && cursorPosition === text.length) { view.emojiMove(1); e.accepted = true }
+                  else if (e.key === Qt.Key_Left && cursorPosition === 0) { view.emojiMove(-1); e.accepted = true }
+                  else if (e.key === Qt.Key_PageDown) { view.emojiMove(perRow * 4); e.accepted = true }
+                  else if (e.key === Qt.Key_PageUp) { view.emojiMove(-perRow * 4); e.accepted = true }
+                }
+              }
+              Button { iconText: "󰅖"; tooltipText: "Close"; onClicked: view.closeEmojiPicker() }
+            }
+
+            Item {
+              Layout.fillWidth: true
+              Layout.fillHeight: true
+
+              GridView {
+                id: emojiGrid
+                objectName: "emojiGrid"
+                anchors.fill: parent
+                clip: true
+                cellWidth: Style.space(42)
+                cellHeight: Style.space(42)
+                model: view.emojiPickerOpen ? view.emojiVisible : []
+                boundsBehavior: Flickable.StopAtBounds
+                MouseArea { anchors.fill: parent; z: 10; acceptedButtons: Qt.NoButton; onWheel: function(ev) { view.scrollBy(emojiGrid, ev) } }
+                delegate: Item {
+                  required property var modelData
+                  required property int index
+                  readonly property bool keyed: index === view.emojiIndex
+                  width: emojiGrid.cellWidth
+                  height: emojiGrid.cellHeight
+                  Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: Style.space(2)
+                    radius: Style.cornerRadius
+                    color: keyed ? Style.selectedFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                           : emojiCellHover.containsMouse ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent) : "transparent"
+                    border.color: Util.alpha(Commons.Color.accent, 0.8)
+                    border.width: keyed ? 1 : 0
+                    Text {
+                      anchors.centerIn: parent
+                      text: modelData.glyph
+                      textFormat: Text.PlainText
+                      color: view.fg
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.iconLarge
+                    }
+                    MouseArea {
+                      id: emojiCellHover
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onEntered: view.emojiHoverLabel = modelData.code === "custom" ? ("Custom " + modelData.glyph) : (":" + modelData.code + ":")
+                      onExited: view.emojiHoverLabel = ""
+                      onClicked: view.react(view.emojiTarget, modelData.glyph)
+                    }
+                  }
+                }
+              }
+
+              Text {
+                anchors.centerIn: parent
+                visible: view.emojiPickerOpen && view.emojiVisible.length === 0
+                text: "No matching emoji — paste any emoji above and press Enter"
+                textFormat: Text.PlainText
+                color: view.dim
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(8)
+              Text {
+                readonly property var currentItem: view.emojiVisible.length > 0
+                  ? view.emojiVisible[Math.max(0, Math.min(view.emojiVisible.length - 1, view.emojiIndex))]
+                  : null
+                text: view.emojiHoverLabel.length > 0 ? view.emojiHoverLabel
+                      : (currentItem ? (currentItem.code === "custom" ? ("Custom " + currentItem.glyph) : (":" + currentItem.code + ":")) : "")
+                textFormat: Text.PlainText
+                color: Commons.Color.accent
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+              Item { Layout.fillWidth: true }
+              Text {
+                visible: view.emojiTarget !== null
+                text: view.emojiTarget ? ("Reacting to " + view.emojiTarget.who + (view.emojiTarget.body ? (": \"" + Model.singleLine(view.emojiTarget.body, 48) + "\"") : "")) : ""
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                Layout.maximumWidth: emojiPicker.width * 0.65
+                color: view.dim
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
               }
             }
           }
@@ -3411,6 +3674,9 @@ Item {
                 } else if (event.key === Qt.Key_T && ctrl && !(event.modifiers & (Qt.ShiftModifier | Qt.AltModifier))) {
                   view.toggleTelemetry()
                   event.accepted = true
+                } else if (event.key === Qt.Key_Comma && ctrl && !(event.modifiers & (Qt.ShiftModifier | Qt.AltModifier))) {
+                  view.requestSettings()
+                  event.accepted = true
                 } else if (ctrl && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_C) {
                   view.startCall()
                   event.accepted = true
@@ -3497,7 +3763,7 @@ Item {
             text: "?"
             tooltipText: "Every shortcut"
             selected: view.helpOpen
-            onClicked: { view.helpOpen = !view.helpOpen; view.pickerOpen = false }
+            onClicked: { view.helpOpen = !view.helpOpen; view.pickerOpen = false; view.emojiPickerOpen = false; view.emojiTarget = null }
           }
         }
       }

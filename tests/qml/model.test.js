@@ -45,6 +45,26 @@ test("toastFromMessage honours notify flag and sanitises", () => {
   assert.equal(g.title, "Trin[0mity · Crew")
 })
 
+test("toastFromReaction honours notify, removed, previewEnabled and sanitises", () => {
+  const data = {
+    notify: true, removed: false, conversation: "number:+15550002222",
+    senderName: "Trin\x1b[0mity", conversationName: "Trinity",
+    emoji: "🔥", preview: 'Reacted 🔥 to "hello\nworld"', ts: 5, isGroup: false
+  }
+  const t = M.toastFromReaction(data, true)
+  assert.equal(t.title, "Trin[0mity")
+  assert.equal(t.body, 'Reacted 🔥 to "hello world"')
+  assert.equal(t.attachments, 0)
+  assert.equal(M.toastFromReaction({ ...data, notify: false }, true), null)
+  assert.equal(M.toastFromReaction({ ...data, removed: true }, true), null)
+  assert.equal(M.toastFromReaction({ ...data, conversation: 5 }, true), null)
+  assert.equal(M.toastFromReaction(null, true), null)
+  assert.equal(M.toastFromReaction(data, false).body, "New reaction")
+  assert.equal(M.toastFromReaction({ ...data, preview: "" }, true).body, "Reacted 🔥 to a message")
+  const g = M.toastFromReaction({ ...data, isGroup: true, conversationName: "Crew" }, true)
+  assert.equal(g.title, "Trin[0mity · Crew")
+})
+
 test("sortConversations newest first, unread breaks ties", () => {
   const out = M.sortConversations([{ key: "a", lastTs: 1 }, { key: "b", lastTs: 5 }, { key: "c", lastTs: 5, unread: 2 }])
   assert.deepEqual(out.map(c => c.key), ["c", "b", "a"])
@@ -154,8 +174,25 @@ test("what the views draw: initials, days, clock time, reactions, versions", () 
   assert.equal(M.clockTime(0), "")
 
   assert.equal(M.reactionSummary({ a: "👍", b: "👍", c: "❤️" }), "👍 2  ❤️")
+  assert.equal(M.reactionSummary({ a: "🏳️‍🌈" }), "🏳️‍🌈")
   assert.equal(M.reactionSummary({ a: "\x1b" }), "")
   assert.equal(M.reactionSummary(null), "")
+
+  const groups = M.reactionGroups(
+    { "number:+15550002222": "👍", "number:+15550001111": "👍", "number:+15550003333": "🏳️‍🌈" },
+    { "number:+15550002222": "Trin\x1bity", "number:+15550001111": "You", "number:+15550003333": "Morpheus" },
+    "+15550001111"
+  )
+  assert.equal(groups.length, 2)
+  assert.deepEqual(groups[0], { emoji: "👍", count: 2, label: "👍 2", senders: ["You", "Trinity"], mine: true, tooltip: "👍  You, Trinity" })
+  assert.deepEqual(groups[1], { emoji: "🏳️‍🌈", count: 1, label: "🏳️‍🌈", senders: ["Morpheus"], mine: false, tooltip: "🏳️‍🌈  Morpheus" })
+  assert.deepEqual(M.parseReactionGroups(JSON.stringify(groups)), groups)
+  assert.deepEqual(M.parseReactionGroups(""), [])
+  assert.deepEqual(M.parseReactionGroups("not-json"), [])
+  // Fallback names when reactionNames is absent.
+  const fallback = M.reactionGroups({ "number:+15550001111": "❤️", "number:+15550002222": "❤️" }, null, "+15550001111")
+  assert.equal(fallback[0].tooltip, "❤️  You, +15550002222")
+  assert.equal(fallback[0].mine, true)
 
   // Disappearing-message timers
   assert.deepEqual(M.TIMERS.map(function(t) { return t.seconds }), [0, 30, 300, 3600, 28800, 86400, 604800, 2419200])
@@ -220,6 +257,25 @@ test("Emoji.js converts after a space", () => {
   assert.equal(E.convertBeforeCursor("see http://x/ ", 14), null)
   assert.equal(E.convertBeforeCursor("a :nope: ", 9), null)
   assert.equal(E.lookup("SMILE"), "😄")
+
+  // Reaction emoji picker catalog and search.
+  assert.ok(E.CATEGORIES.length >= 6)
+  assert.ok(E.ALL.length >= 350)
+  const uniqueGlyphs = new Set(E.ALL.map(x => x.glyph))
+  assert.equal(uniqueGlyphs.size, E.ALL.length)
+  assert.equal(E.filterEmoji("", "all").length, E.ALL.length)
+  const food = E.filterEmoji("", "food")
+  assert.ok(food.length > 20 && food.every(x => x.cat === "food"))
+  assert.equal(E.filterEmoji("fire", "all")[0].glyph, "🔥")
+  assert.equal(E.filterEmoji(":+1:", "all")[0].glyph, "👍")
+  assert.equal(E.filterEmoji("heart eyes", "food")[0].glyph, "😍")
+  // Any pasted custom emoji not in the table is offered first.
+  const custom = E.filterEmoji("🏳️‍⚧️", "all")
+  assert.equal(custom[0].glyph, "🏳️‍⚧️")
+  assert.equal(custom[0].code, "custom")
+  assert.equal(E.isCustomEmoji("🫶🏽"), true)
+  assert.equal(E.isCustomEmoji("abc"), false)
+  assert.equal(E.isCustomEmoji("🔥 👍"), false)
 })
 
 // The same cases the bridge's Python rule is tested against (tests/python/test_protocol_rpc.py),

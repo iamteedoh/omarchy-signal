@@ -56,6 +56,29 @@ function toastFromMessage(data, previewEnabled) {
   }
 }
 
+// Build the popup model for an incoming reaction event. Returns null when the
+// bridge says not to notify (outgoing, removed, muted, reaction notifications off).
+function toastFromReaction(data, previewEnabled) {
+  if (!data || data.notify !== true || data.removed === true) return null
+  var key = typeof data.conversation === "string" ? data.conversation : ""
+  if (!key) return null
+  var sender = singleLine(data.senderName || data.sender || "Signal", 80)
+  var convName = singleLine(data.conversationName || sender, 80)
+  var title = data.isGroup ? (sender + " · " + convName) : sender
+  var emoji = singleLine(data.emoji || "", 16)
+  var fallback = emoji ? ("Reacted " + emoji + " to a message") : "New reaction"
+  var body = previewEnabled === false ? "New reaction" : singleLine(data.preview || fallback, 400)
+  return {
+    key: key,
+    ts: typeof data.ts === "number" ? data.ts : 0,
+    title: title,
+    body: body,
+    convName: convName,
+    isGroup: data.isGroup === true,
+    attachments: 0
+  }
+}
+
 // Sort conversations newest-first, unread first when the timestamps tie.
 function sortConversations(list) {
   var arr = Array.isArray(list) ? list.slice() : []
@@ -262,12 +285,64 @@ function reactionSummary(reactions) {
   if (!reactions || typeof reactions !== "object") return ""
   var order = [], count = {}
   for (var k in reactions) {
-    var e = singleLine(reactions[k], 8)
+    var e = singleLine(reactions[k], 16)
     if (!e) continue
     if (!(e in count)) { count[e] = 0; order.push(e) }
     count[e] += 1
   }
   return order.map(function(e) { return count[e] > 1 ? e + " " + count[e] : e }).join("  ")
+}
+
+// Grouped reaction pills [{emoji, count, label, senders, mine, tooltip}] so each
+// reaction emoji can show who reacted on hover and toggle your own reaction.
+function reactionGroups(reactions, reactionNames, account) {
+  if (!reactions || typeof reactions !== "object") return []
+  var names = (reactionNames && typeof reactionNames === "object") ? reactionNames : {}
+  var mineKey = typeof account === "string" && account ? ("number:" + account) : ""
+  var order = [], byEmoji = {}
+  for (var k in reactions) {
+    if (!Object.prototype.hasOwnProperty.call(reactions, k)) continue
+    var e = singleLine(reactions[k], 16)
+    if (!e) continue
+    var rawName = Object.prototype.hasOwnProperty.call(names, k) ? names[k] : ""
+    var isMine = (mineKey !== "" && k === mineKey) || rawName === "You"
+    var who = rawName ? singleLine(rawName, 80)
+      : (isMine ? "You" : singleLine(String(k).replace(/^(number|uuid|username):/, ""), 80))
+    if (!who) who = "?"
+    if (!(e in byEmoji)) {
+      byEmoji[e] = { emoji: e, count: 0, senders: [], mine: false }
+      order.push(e)
+    }
+    var g = byEmoji[e]
+    g.count += 1
+    if (isMine) {
+      g.mine = true
+      g.senders.unshift(who)
+    } else {
+      g.senders.push(who)
+    }
+  }
+  return order.map(function(e) {
+    var g = byEmoji[e]
+    return {
+      emoji: g.emoji,
+      count: g.count,
+      label: g.count > 1 ? g.emoji + " " + g.count : g.emoji,
+      senders: g.senders,
+      mine: g.mine,
+      tooltip: g.emoji + "  " + g.senders.join(", ")
+    }
+  })
+}
+
+function parseReactionGroups(jsonStr) {
+  if (typeof jsonStr !== "string" || !jsonStr || jsonStr === "[]") return []
+  try {
+    var arr = JSON.parse(jsonStr)
+    return Array.isArray(arr) ? arr : []
+  } catch (e) {
+    return []
+  }
 }
 
 // True when version a is a release newer than b ("0.10.0" > "0.9.3").
@@ -364,7 +439,7 @@ function sizeLabel(bytes) {
 
 // Rows for the message list of a conversation window, oldest first. Every
 // field is a string, number or boolean: the rows go into a ListModel.
-function threadRows(rows, limit) {
+function threadRows(rows, limit, account) {
   var list = Array.isArray(rows) ? rows.slice(-(limit || 60)) : []
   var prevSender = null, prevDay = ""
   return list.map(function(m) {
@@ -432,6 +507,7 @@ function threadRows(rows, limit) {
       deleted: m.deleted === true,
       quote: singleLine(m.quoteText || "", 200),
       reactions: reactionSummary(m.reactions),
+      reactionsJson: JSON.stringify(reactionGroups(m.reactions, m.reactionNames, account)),
       day: day,
       newDay: newDay,
       firstOfRun: firstOfRun,
@@ -574,6 +650,7 @@ if (typeof module !== "undefined") {
     singleLine: singleLine,
     parseEventLine: parseEventLine,
     toastFromMessage: toastFromMessage,
+    toastFromReaction: toastFromReaction,
     sortConversations: sortConversations,
     filterRows: filterRows,
     unreadLabel: unreadLabel,
@@ -592,6 +669,8 @@ if (typeof module !== "undefined") {
     dayLabel: dayLabel,
     clockTime: clockTime,
     reactionSummary: reactionSummary,
+    reactionGroups: reactionGroups,
+    parseReactionGroups: parseReactionGroups,
     tickText: tickText,
     versionNewer: versionNewer,
     TIMERS: TIMERS,

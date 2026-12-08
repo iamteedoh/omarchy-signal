@@ -157,6 +157,11 @@ Panel {
     root.execArgv(["omarchy-launch-terminal", root.pluginDir + "/scripts/run-update.sh"])
     root.close()
   }
+  function openSettings() {
+    if (root.service) root.service.openSettings()
+    else root.execArgv(["omarchy-shell", "iamteedoh.signal", "settings"])
+    root.close()
+  }
 
   visible: !(hideWhenZero && unread === 0 && !opened)
   implicitWidth: visible ? button.implicitWidth : 0

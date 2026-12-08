@@ -178,6 +178,7 @@ Column {
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(2)
       Button {
+        id: chatsTabBtn
         text: "Chats"; foreground: owner.fg; fontSize: Style.font.caption
         verticalPadding: Style.space(3)
         selected: !owner.showContacts
@@ -185,9 +186,17 @@ Column {
       }
       Button {
         text: "Contacts"; foreground: owner.fg; fontSize: Style.font.caption
+        height: chatsTabBtn.implicitHeight
         verticalPadding: Style.space(3)
         selected: owner.showContacts
         onClicked: if (!owner.showContacts) owner.toggleMode()
+      }
+      Button {
+        iconText: "󰒓"; tooltipText: "Settings"; foreground: owner.fg
+        iconSize: Style.font.bodySmall
+        height: chatsTabBtn.implicitHeight
+        verticalPadding: Style.space(3)
+        onClicked: owner.openSettings()
       }
     }
   }

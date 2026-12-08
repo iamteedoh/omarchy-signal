@@ -108,6 +108,7 @@ class Config:
     notification_content: str = "name-and-message"   # name-and-message | name-only | none  (like Signal's "Notification content")
     notification_preview: bool = True      # legacy alias: False == "name-only"
     notification_timeout_ms: int = 8000
+    reaction_notifications: bool = True    # notify when someone reacts to a message
     respect_dnd: bool = True               # no popups while Omarchy's Do Not Disturb is on
     notification_sound: str = ""           # sound file played with a popup (empty = silent)
     typing_indicators: bool = True
@@ -217,6 +218,8 @@ SETTINGS: list[dict] = [
      "choices": ["popup", "system", "off"], "help": "popup: click-to-reply toast · system: plain Omarchy notification · off"},
     {"section": "Notifications", "key": "notification_content", "label": "Notification content", "type": "choice",
      "choices": ["name-and-message", "name-only", "none"], "help": "What a popup reveals: sender and text, sender only, or neither"},
+    {"section": "Notifications", "key": "reaction_notifications", "label": "Reaction notifications", "type": "bool",
+     "help": "Show a notification when someone reacts to a message"},
     {"section": "Notifications", "key": "notification_timeout_ms", "label": "Popup stays for (ms)", "type": "int",
      "min": 1000, "max": 120000, "step": 1000, "help": "How long a popup stays on screen"},
     {"section": "Notifications", "key": "respect_dnd", "label": "Honor Do Not Disturb", "type": "bool",

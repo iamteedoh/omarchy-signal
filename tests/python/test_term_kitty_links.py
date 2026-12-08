@@ -258,6 +258,38 @@ class SettingsTests(unittest.TestCase):
         cfg = Config.from_dict({"notification_preview": False, "notification_content": "none"})
         self.assertEqual(cfg.notification_content, "none")
 
+    def test_cli_settings_json(self):
+        import io, json, os
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from omarchy_signal import cli
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "XDG_CONFIG_HOME": d, "OMARCHY_SIGNAL_RUNTIME_DIR": d}
+            with mock.patch.dict(os.environ, env, clear=True):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(["settings", "--json"])
+                self.assertEqual(rc, 0)
+                data = json.loads(buf.getvalue())
+                by_key = {it["key"]: it for it in data["items"]}
+                self.assertIn("reaction_notifications", by_key)
+                self.assertTrue(by_key["reaction_notifications"]["value"])
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(["settings", "--json", "reaction_notifications", "false"])
+                self.assertEqual(rc, 0)
+                res = json.loads(buf.getvalue())
+                self.assertEqual(res["key"], "reaction_notifications")
+                self.assertFalse(res["value"])
+                self.assertFalse(res["restartRequired"])
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(["settings", "--json", "reaction_notifications"])
+                self.assertEqual(rc, 0)
+                self.assertFalse(json.loads(buf.getvalue())["value"])
+
 
 class ScreenCellsTests(unittest.TestCase):
     def test_replays_moves_colours_links_and_images(self):

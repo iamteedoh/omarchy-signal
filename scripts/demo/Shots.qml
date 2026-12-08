@@ -63,6 +63,7 @@ ShellRoot {
     function runSetup() {}
     function runLink() {}
     function runUpdate() {}
+    function openSettings() {}
   }
 
   function sp(px) { return Commons.Style.space(px) }

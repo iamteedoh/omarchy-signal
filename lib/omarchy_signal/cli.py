@@ -608,7 +608,12 @@ def cmd_settings(args) -> int:
     from .config import RESTART_REQUIRED, SETTINGS, coerce_setting, save_config, setting_spec
     paths = _paths()
     cfg = Config.load(paths)
+    as_json = bool(getattr(args, "json", False))
     if args.key is None:
+        if as_json:
+            items = [{**spec, "restart": bool(spec.get("restart")), "value": getattr(cfg, spec["key"])} for spec in SETTINGS]
+            print(json.dumps({"configFile": str(paths.config_file), "items": items}, ensure_ascii=False))
+            return 0
         section = None
         for spec in SETTINGS:
             if spec["section"] != section:
@@ -621,35 +626,62 @@ def cmd_settings(args) -> int:
         return 0
     spec = setting_spec(args.key)
     if spec is None:
-        print(f"unknown setting: {args.key}", file=sys.stderr)
+        if as_json:
+            print(json.dumps({"error": f"unknown setting: {args.key}"}))
+        else:
+            print(f"unknown setting: {args.key}", file=sys.stderr)
         return 2
     if args.value is None:
         value = getattr(cfg, args.key)
-        print(str(value).lower() if isinstance(value, bool) else value)
+        if as_json:
+            print(json.dumps({"key": args.key, "value": value, "restart": bool(spec.get("restart"))}, ensure_ascii=False))
+        else:
+            print(str(value).lower() if isinstance(value, bool) else value)
         return 0
     try:
         new = coerce_setting(args.key, args.value)
     except ValueError as exc:
-        print(f"omarchy-signal: {exc}", file=sys.stderr)
+        if as_json:
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"omarchy-signal: {exc}", file=sys.stderr)
         return 2
     setattr(cfg, args.key, new)
     cfg = Config.from_dict({k: getattr(cfg, k) for k in cfg.__dataclass_fields__})   # re-run the clamps
+    actual = getattr(cfg, args.key)
     save_config(cfg, paths)
-    print(f"{args.key} = {str(new).lower() if isinstance(new, bool) else new}")
-    if args.key in RESTART_REQUIRED:
-        print("takes effect after: systemctl --user restart omarchy-signal")
+    needs_restart = args.key in RESTART_REQUIRED
+    if needs_restart:
+        if as_json:
+            print(json.dumps({"key": args.key, "value": actual, "restartRequired": True, "bridgeReloaded": False}, ensure_ascii=False))
+        else:
+            print(f"{args.key} = {str(actual).lower() if isinstance(actual, bool) else actual}")
+            print("takes effect after: systemctl --user restart omarchy-signal")
         return 0
 
+    reloaded = False
+    pending: list[str] = []
+
     async def go(client, hello):
+        nonlocal reloaded, pending
         res = await client.request("reloadConfig")
-        if res.get("restartRequired"):
-            print("pending a bridge restart: " + ", ".join(res["restartRequired"]))
+        reloaded = True
+        pending = list(res.get("restartRequired") or [])
         return 0
     try:
-        return asyncio.run(_with_client(go))
+        asyncio.run(_with_client(go))
     except BridgeUnavailable:
-        print("(bridge not running; it will read the new value when it starts)")
-        return 0
+        reloaded = False
+    if as_json:
+        print(json.dumps({"key": args.key, "value": actual, "restartRequired": False,
+                          "bridgeReloaded": reloaded, "pendingRestart": pending}, ensure_ascii=False))
+    else:
+        print(f"{args.key} = {str(actual).lower() if isinstance(actual, bool) else actual}")
+        if not reloaded:
+            print("(bridge not running; it will read the new value when it starts)")
+        elif pending:
+            print("pending a bridge restart: " + ", ".join(pending))
+    return 0
 
 
 def cmd_save_media(args) -> int:
@@ -1064,6 +1096,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_link)
 
     s = sub.add_parser("settings", help="list or change settings (notifications, privacy, media, appearance)")
+    s.add_argument("--json", action="store_true", help="output JSON for programmatic callers")
     s.add_argument("key", nargs="?")
     s.add_argument("value", nargs="?")
     s.set_defaults(fn=cmd_settings)

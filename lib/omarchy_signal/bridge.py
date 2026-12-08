@@ -44,7 +44,7 @@ from .media import MediaCache, MicMeter, VideoManager, VoiceRecorder
 from .rpc import JsonRpcClient, RpcClosed, RpcError
 from .sanitize import (E164, InvalidAttachment, InvalidRecipient, Recipient, classify_recipient,
                        clean_name, clean_text, parse_conversation_key, safe_attachment_path)
-from .store import Store
+from .store import Message, Store
 
 log = logging.getLogger("omarchy_signal.bridge")
 
@@ -471,6 +471,7 @@ class Bridge:
             "historyEnabled": self.cfg.history_enabled, "notifications": self.cfg.notifications,
             "notificationPreview": self.cfg.notification_preview,
             "notificationContent": self.cfg.notification_content,
+            "reactionNotifications": self.cfg.reaction_notifications,
             "respectDnd": self.cfg.respect_dnd,
             "emojiAutoconvert": self.cfg.emoji_autoconvert,
             "attachmentThumbnails": self.cfg.attachment_thumbnails,
@@ -562,10 +563,14 @@ class Bridge:
                                              "senderName": ev.sender_name or self.store.display_name(ev.sender.key),
                                              "typing": ev.typing == "started"})
         elif ev.kind == "reaction":
-            if self.store.apply_reaction(ev):
-                await self._broadcast("reaction", {"conversation": ev.conversation.key, "ts": ev.reaction_target_ts,
-                                                   "sender": ev.sender.key if ev.sender else "", "emoji": ev.emoji,
-                                                   "removed": ev.reaction_removed})
+            if ev.sender_name and ev.sender and ev.sender.kind in ("number", "uuid"):
+                self.store.remember_contact_name(ev.sender, ev.sender_name)
+            applied = self.store.apply_reaction(ev)
+            conv = self.store.conversation(ev.conversation.key)
+            target = self.store.message(ev.conversation.key, ev.reaction_target_ts) if applied else None
+            if applied or (not ev.outgoing and not ev.reaction_removed and bool(ev.emoji)):
+                payload = self._reaction_payload(ev, muted=bool(conv and conv.muted), target=target)
+                await self._broadcast("reaction", payload)
         elif ev.kind == "remote_delete":
             victim = self.store.message(ev.conversation.key, ev.delete_target_ts)
             if self.store.apply_remote_delete(ev):
@@ -600,6 +605,54 @@ class Bridge:
             "muted": muted, "quoteText": ev.quote_text, "expiresIn": ev.expires_in,
             "viewOnce": ev.view_once, "notify": (not ev.outgoing) and (not muted) and self.cfg.notifications != "off",
         }
+
+    def _reaction_payload(self, ev: Event, *, muted: bool, target: Message | None) -> dict:
+        conv_name = self.store.display_name(ev.conversation.key) if not ev.group_name else ev.group_name
+        sender_name = ev.sender_name or (self.store.display_name(ev.sender.key) if ev.sender else "")
+        is_own = ev.outgoing or (bool(self.account) and ev.sender is not None and ev.sender.key == f"number:{self.account}")
+        content = self.cfg.notification_content
+        if content == "name-and-message":
+            if target and not target.deleted and target.body:
+                excerpt = clean_text(target.body, max_length=120, single_line=True)
+                preview = f'Reacted {ev.emoji} to "{excerpt}"'
+            elif target and not target.deleted and target.attachments:
+                kind = target.attachments[0].content_type.split("/")[0]
+                label = {"image": "📷 Photo", "video": "🎞 Video", "audio": "🎤 Voice message"}.get(kind, "📎 Attachment")
+                preview = f"Reacted {ev.emoji} to {label}"
+            else:
+                preview = f"Reacted {ev.emoji} to a message" if ev.emoji else "New reaction"
+        else:
+            preview = "New reaction"
+        popup_sender = sender_name if content != "none" else "Signal"
+        popup_conv = conv_name if content != "none" else "New reaction"
+        notify = (
+            (not is_own)
+            and (not ev.reaction_removed)
+            and bool(ev.emoji)
+            and (not muted)
+            and self.cfg.notifications != "off"
+            and self.cfg.reaction_notifications
+        )
+        return {
+            "conversation": ev.conversation.key, "conversationName": popup_conv,
+            "isGroup": ev.conversation.kind == "group" and content != "none",
+            "ts": ev.reaction_target_ts, "sender": ev.sender.key if ev.sender else "",
+            "senderName": popup_sender, "emoji": ev.emoji, "removed": ev.reaction_removed,
+            "preview": clean_text(preview, max_length=300, single_line=True),
+            "outgoing": is_own, "muted": muted, "notify": notify,
+        }
+
+    def _reaction_names(self, reactions: dict[str, str]) -> dict[str, str]:
+        if not reactions:
+            return {}
+        mine = f"number:{self.account}" if self.account else ""
+        return {key: ("You" if (mine and key == mine) else self.store.display_name(key)) for key in reactions}
+
+    def _msg_json(self, m: Message) -> dict:
+        d = m.to_json()
+        if m.reactions:
+            d["reactionNames"] = self._reaction_names(m.reactions)
+        return d
 
     def _locate_attachments(self, conv_key: str, ts: int, attachments: list[Attachment]) -> None:
         """signal-cli writes attachments to <data-dir>/attachments/<id>. Record
@@ -795,15 +848,15 @@ class Bridge:
     async def op_history(self, p: dict) -> list[dict]:
         rec = parse_conversation_key(p["conversation"])
         msgs = self.store.history(rec.key, before_ts=max(0, p.get("before", 0)), limit=p.get("limit", 50))
-        return [m.to_json() for m in msgs]
+        return [self._msg_json(m) for m in msgs]
 
     async def op_message(self, p: dict) -> dict | None:
         rec = parse_conversation_key(p["conversation"])
         m = self.store.message(rec.key, p["ts"])
-        return m.to_json() if m else None
+        return self._msg_json(m) if m else None
 
     async def op_search(self, p: dict) -> list[dict]:
-        return [m.to_json() for m in self.store.search(p["query"], limit=p.get("limit", 50))]
+        return [self._msg_json(m) for m in self.store.search(p["query"], limit=p.get("limit", 50))]
 
     async def op_contacts(self, p: dict) -> list[dict]:
         contacts = self.store.contacts()
@@ -1110,7 +1163,7 @@ class Bridge:
         if author.kind not in ("number", "uuid"):
             raise ValueError("reaction author must be a person")
         emoji = clean_name(p["emoji"], max_length=16)
-        if not emoji or len(emoji) > 8 or any(ch.isascii() and ch.isalnum() for ch in emoji):
+        if not emoji or len(emoji) > 16 or any((ch.isascii() and ch.isalnum()) or ch.isspace() for ch in emoji):
             raise ValueError("emoji must be a single emoji")
         params: dict[str, Any] = {"account": account, "emoji": emoji, "targetAuthor": author.value,
                                   "targetTimestamp": p["ts"], "remove": bool(p.get("remove", False))}
@@ -1121,7 +1174,8 @@ class Bridge:
                    reaction_target_author=author.key, reaction_removed=bool(p.get("remove", False)))
         self.store.apply_reaction(ev)
         await self._broadcast("reaction", {"conversation": rec.key, "ts": p["ts"], "sender": f"number:{account}",
-                                           "emoji": emoji, "removed": ev.reaction_removed})
+                                           "emoji": emoji, "removed": ev.reaction_removed,
+                                           "outgoing": True, "notify": False})
         return {"ok": True}
 
     async def op_mute(self, p: dict) -> dict:
