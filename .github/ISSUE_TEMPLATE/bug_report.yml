@@ -1,63 +1,47 @@
 ---
 name: Bug report
-description: Report a reproducible omarchy-signal problem
-labels: ["bug"]
+description: "Report a reproducible bug in omarchy-signal"
+title: "[Bug]: "
+labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a problem. Do not paste phone numbers, message
-        contents, your signal-cli data directory, tokens, or other private
-        details from your machine.
+        Thanks for reporting a bug!
+        - **Looking for a new feature or enhancement?** Please use [GitHub Discussions (Ideas)](https://github.com/iamteedoh/omarchy-signal/discussions/categories/ideas) instead.
+        - **Planning to submit a PR?** Wait for the maintainer to add the `confirmed` label before writing code — unsolicited PRs are closed automatically.
+        - **Never paste** secrets, tokens, passwords, SSH keys, kubeconfigs, or private host details.
 
   - type: input
     id: version
     attributes:
-      label: omarchy-signal version
-      description: Provide a release tag or commit SHA (`omarchy-signal status` prints the bridge version).
+      label: "omarchy-signal version"
+      description: Provide a release tag or commit SHA.
       placeholder: v0.1.0 or 0123456
     validations:
       required: true
 
-  - type: dropdown
-    id: component
-    attributes:
-      label: Component
-      options:
-        - Terminal client (omarchy-signal tui)
-        - Popup notifications / reply dialog (Service.qml)
-        - Chat window (ConversationView.qml)
-        - Bar widget / conversation list (BarWidget.qml)
-        - Bridge service (systemd unit, signal-cli supervision)
-        - Command line (send, react, history, link, doctor)
-        - Installer / uninstaller / post-update hook
-        - Settings or configuration
-        - CI or release automation
-        - Documentation
-    validations:
-      required: true
-
-  - type: input
+  - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: Omarchy version, terminal (Ghostty / kitty / WezTerm / other), signal-cli version. Redact private details.
-      placeholder: Omarchy 4.0.2, Ghostty 1.2, signal-cli 0.14.6
+      description: Include relevant OS, runtime/language version, and platform details (redact private info).
+      placeholder: "e.g. Arch Linux / macOS 15, Python 3.12"
     validations:
       required: true
 
   - type: textarea
     id: what-happened
     attributes:
-      label: What happened?
-      description: Describe the observed and expected behavior.
+      label: What happened vs. expected behavior
+      description: Clearly describe what you observed and what you expected instead.
     validations:
       required: true
 
   - type: textarea
     id: reproduction
     attributes:
-      label: Steps to reproduce
+      label: Minimal steps to reproduce
       placeholder: |
         1. Run ...
         2. Observe ...
@@ -68,6 +52,18 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Relevant redacted output
-      description: "`omarchy-signal doctor` and `journalctl --user -u omarchy-signal -n 50` are the most useful. Remove names, numbers and message text before pasting."
+      label: Relevant redacted output or logs
+      description: Remove all secrets, tokens, and private infrastructure details before pasting.
       render: shell
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Pre-flight checklist
+      options:
+        - label: I searched existing Issues and Discussions to confirm this is not a duplicate.
+          required: true
+        - label: This is a reproducible bug report, not a feature request or usage question.
+          required: true
+        - label: I removed all secrets, tokens, credentials, and private details from this report.
+          required: true
