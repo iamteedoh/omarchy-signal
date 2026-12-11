@@ -6,13 +6,29 @@
 [![Patreon](https://img.shields.io/badge/Patreon-support-f96854?logo=patreon)](https://patreon.com/iamteedoh)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/iamteedoh)
 
-> [!IMPORTANT]
-> **Contribution & Maintenance Policy:** This project is solo-maintained on a best-effort basis.
-> - **Bug fixes only:** Pull requests are only accepted for bugs that have a **confirmed** GitHub Issue first.
-> - **Feature requests:** Share ideas in [GitHub Discussions (Ideas)](https://github.com/iamteedoh/omarchy-signal/discussions/categories/ideas) — unsolicited feature PRs will be closed without review.
-> - **Want custom features?** Forking under the GPLv3 license is welcomed and encouraged (forks are self-supported).
+> [!WARNING]
+> **This repository is retired and archived — development has moved to [sigdesk](https://github.com/iamteedoh/sigdesk).**
 >
-> Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull request.
+> `omarchy-signal` has been unified into **[iamteedoh/sigdesk](https://github.com/iamteedoh/sigdesk)**, a single codebase for **Omarchy**, **Hyprland**, **KDE Plasma**, **COSMIC**, generic Wayland/X11 desktops, and standalone terminal (`--tui`) installs with direct releases and no marketplace review delays.
+>
+> ### Migrating from `omarchy-signal` to `sigdesk`
+>
+> 1. Remove the legacy Omarchy plugin (this leaves your linked `~/.local/share/signal-cli` account untouched):
+>    ```bash
+>    omarchy plugin remove iamteedoh.signal
+>    # or, if installed from source: ./uninstall.sh
+>    ```
+> 2. Install `sigdesk`:
+>    ```bash
+>    git clone https://github.com/iamteedoh/sigdesk.git
+>    cd sigdesk
+>    ./install.sh        # full Omarchy desktop + TUI (follows colors.toml & bindings.lua)
+>    # or ./install.sh --tui for terminal-only mode
+>    ```
+> 3. `sigdesk`'s installer automatically migrates your existing `~/.config/omarchy-signal` config and `~/.local/share/omarchy-signal` message history while keeping your linked Signal account intact.
+
+> [!IMPORTANT]
+> **Contribution & Maintenance Policy:** This repository is archived and read-only. Please open bug reports or feature ideas in **[iamteedoh/sigdesk](https://github.com/iamteedoh/sigdesk)** (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 Signal messenger for the [Omarchy](https://omarchy.org) desktop: a terminal
 client that renders images and links inline, popup notifications you can
